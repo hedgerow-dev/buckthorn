@@ -11,7 +11,7 @@ Nothing is installed, imported or run.
 
 ![License MIT](https://img.shields.io/badge/license-MIT-013D5A?style=flat-square&labelColor=013D5A)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-013D5A?style=flat-square&labelColor=013D5A)
-![Status 0.1 preview](https://img.shields.io/badge/status-0.1_preview-708C69?style=flat-square&labelColor=013D5A)
+![Status 0.3.0](https://img.shields.io/badge/status-0.3.0-708C69?style=flat-square&labelColor=013D5A)
 ![Code it runs: none](https://img.shields.io/badge/code_it_runs-none-F4A25B?style=flat-square&labelColor=013D5A)
 
 </div>
