@@ -177,6 +177,7 @@ def test_json_schema_is_stable(make_wheel, capsys):
         "version",
         "input",
         "source",
+        "resolved_from",
         "path",
         "sha256",
         "verdict",
@@ -398,3 +399,122 @@ def test_progress_stays_off_stderr_unless_verbose(tmp_path, make_wheel, monkeypa
 def test_double_dash_keeps_a_token_from_becoming_an_option(capsys):
     assert main(["guard", "--", "--mode=warn"]) == 2
     assert "--mode=warn" in capsys.readouterr().err
+
+
+def _index(pypi, name, releases):
+    """PyPI's project JSON, for --resolve-unpinned: {version: [file entry, ...]}."""
+    document = {"releases": releases}
+    pypi.responses[f"https://pypi.org/pypi/{name}/json"] = json.dumps(document).encode()
+
+
+def _entry(pypi, release, data, yanked=False):
+    filename = f"example_pkg-{release}-py3-none-any.whl"
+    pypi.add("example-pkg", release, filename, data)
+    return {
+        "filename": filename,
+        "url": f"{HOST}/{filename}",
+        "digests": {"sha256": _sha(data)},
+        "yanked": yanked,
+    }
+
+
+def test_resolve_unpinned_checks_the_newest_release_the_spec_allows(
+    make_wheel, monkeypatch, capsys
+):
+    pypi = FakePyPI()
+    clean = make_wheel({"example_pkg/a.py": ""}, WHEEL).read_bytes()
+    flagged = make_wheel({"example_pkg.pth": SHADOW}, WHEEL).read_bytes()
+    releases = {
+        "1.0": [_entry(pypi, "1.0", clean)],
+        "1.1": [_entry(pypi, "1.1", flagged)],
+        "1.2": [_entry(pypi, "1.2", clean, yanked=True)],
+        "2.0b1": [_entry(pypi, "2.0b1", clean)],
+    }
+    _index(pypi, "example-pkg", releases)
+    monkeypatch.setattr(lock, "fetch_url", pypi)
+    # Not the yanked 1.2, not the pre-release 2.0b1: 1.1, as a plain install picks.
+    assert main(["guard", "--json", "--resolve-unpinned", "example-pkg"]) == 1
+    (package,) = _json(capsys)["packages"]
+    assert (package["version"], package["resolved_from"]) == ("1.1", "example-pkg")
+    assert main(["guard", "--resolve-unpinned", "example-pkg<1.1"]) == 0
+    capsys.readouterr()
+    assert main(["guard", "--resolve-unpinned", "example-pkg>=1.0"]) == 1
+    assert "1.1 is the newest release example-pkg>=1.0 allows now" in capsys.readouterr().out
+    # A pinned spec resolves nothing.
+    assert main(["guard", "--json", "--resolve-unpinned", "example-pkg==1.0"]) == 0
+    (package,) = _json(capsys)["packages"]
+    assert package["resolved_from"] is None
+
+
+def test_resolve_unpinned_with_nothing_matching_is_not_verified(monkeypatch, capsys):
+    pypi = FakePyPI()
+    _index(pypi, "example-pkg", {})
+    monkeypatch.setattr(lock, "fetch_url", pypi)
+    assert main(["guard", "--json", "--resolve-unpinned", "example-pkg>=9"]) == 1
+    (package,) = _json(capsys)["packages"]
+    assert package["verdict"] == "not_verified"
+    assert "no release on PyPI matches" in package["reason"]
+
+
+def test_write_allowlist_accepts_a_pinned_release_for_next_time(
+    make_wheel, tmp_path, monkeypatch, capsys
+):
+    pypi = FakePyPI()
+    data = make_wheel({"example_pkg.pth": SHADOW}, WHEEL).read_bytes()
+    pypi.add("example-pkg", "1.0", WHEEL, data)
+    monkeypatch.setattr(lock, "fetch_url", pypi)
+    allow = tmp_path / "buckthorn-allow.json"
+    assert main(["guard", "example-pkg==1.0", "--write-allowlist", str(allow)]) == 0
+    (entry,) = json.loads(allow.read_text())["allow"]
+    assert (entry["rule"], entry["version"]) == ("BKT-PTH-002", "1.0")
+    assert main(["guard", "example-pkg==1.0", "--allowlist", str(allow)]) == 0
+    assert main(["guard", "example-pkg==1.0"]) == 1
+
+
+def test_triple_equals_is_a_pin():
+    assert guard._pinned("example-pkg===1.0") == "1.0"
+    assert guard._pinned("example-pkg==1.*") == ""
+
+
+def _two_wheels(pypi, make_wheel, first: dict, second: dict) -> None:
+    """Release 1.0 with a clean wheel listed first and a flagged one second."""
+    clean = make_wheel({"example_pkg/a.py": ""}, WHEEL).read_bytes()
+    flagged_name = "example_pkg-1.0-1-py3-none-any.whl"
+    flagged = make_wheel({"example_pkg.pth": SHADOW}, flagged_name).read_bytes()
+    entries = []
+    for filename, data, extra in ((WHEEL, clean, first), (flagged_name, flagged, second)):
+        pypi.responses[f"{HOST}/{filename}"] = data
+        entries.append(
+            {"filename": filename, "url": f"{HOST}/{filename}", "digests": {"sha256": _sha(data)}}
+            | extra
+        )
+    api = "https://pypi.org/pypi/example-pkg/1.0/json"
+    pypi.responses[api] = json.dumps({"urls": entries}).encode()
+    _index(pypi, "example-pkg", {"1.0": entries})
+
+
+def test_requires_python_filtering_is_opt_in(make_wheel):
+    pypi = FakePyPI()
+    _two_wheels(pypi, make_wheel, {"requires_python": ">=99"}, {"requires_python": ">=3"})
+    # Off by default, so diff, the MCP server and MCP configs pick as before.
+    assert lock.scan_release("example-pkg", "1.0", fetch=pypi).verdict == "clean"
+    result = lock.scan_release("example-pkg", "1.0", fetch=pypi, match_python=True)
+    assert result.verdict == "flagged"  # the file pip would install here, not the clean one
+
+
+@pytest.mark.parametrize(
+    "argv", [["guard", "example-pkg==1.0"], ["guard", "--resolve-unpinned", "example-pkg"]]
+)
+def test_guard_scans_the_file_this_python_would_install(make_wheel, monkeypatch, argv):
+    pypi = FakePyPI()
+    _two_wheels(pypi, make_wheel, {"requires_python": ">=99"}, {"requires_python": ">=3"})
+    monkeypatch.setattr(lock, "fetch_url", pypi)
+    assert main(argv) == 1
+
+
+def test_a_resolved_version_skips_yanked_files_and_a_pin_does_not(make_wheel, monkeypatch):
+    pypi = FakePyPI()
+    _two_wheels(pypi, make_wheel, {"yanked": True}, {})
+    monkeypatch.setattr(lock, "fetch_url", pypi)
+    assert main(["guard", "--resolve-unpinned", "example-pkg"]) == 1
+    assert main(["guard", "example-pkg==1.0"]) == 0

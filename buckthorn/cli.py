@@ -3,6 +3,8 @@ hf <repo>.
 
 Exit codes: 0 clean, 1 flagged (or not_verified, unless --allow-not-verified),
 2 a usage or input error. guard: 0 allow, 1 block, 2 a usage or input error, 3 warn.
+hook install/uninstall: 0 done or nothing to do, 1 a different entry is there, 2 bad input.
+hook claude: always 0, with its decision on stdout.
 """
 
 from __future__ import annotations
@@ -133,13 +135,54 @@ def main(argv: list[str] | None = None) -> int:
         metavar="FILE",
         help="JSON file of findings you have reviewed and accept, each with a reason",
     )
+    guard.add_argument(
+        "--write-allowlist",
+        type=Path,
+        metavar="FILE",
+        help="accept every finding of this run: write it to FILE (with any --allowlist "
+        "entries), pinned to its version. Review the file before you commit it",
+    )
+    guard.add_argument(
+        "--resolve-unpinned",
+        action="store_true",
+        help="check a spec without ==version at the newest release on PyPI it allows "
+        "(default: not_verified). A later release could differ",
+    )
     guard.add_argument("--cache-dir", type=Path, metavar="DIR", help="keep downloads here")
     guard.add_argument("--json", action="store_true", help="print the decision as JSON")
     guard.add_argument("-f", "--format", choices=("text", "json"), default="text")
     guard.add_argument("-v", "--verbose", action="store_true", help="say what was checked")
+    hook = sub.add_parser(
+        "hook", help="a Claude Code hook that checks pip and uv installs before they run"
+    )
+    hook_sub = hook.add_subparsers(dest="hook_command", required=True)
+    claude = hook_sub.add_parser(
+        "claude", help="read a PreToolUse event on stdin and answer it (Claude Code runs this)"
+    )
+    claude.add_argument("--mode", choices=("block", "warn"), help="passed to guard")
+    claude.add_argument("--allow-not-verified", action="store_true", help="passed to guard")
+    hook_install = hook_sub.add_parser(
+        "install", help="add the hook to this project's .claude/settings.json"
+    )
+    hook_install.add_argument("--mode", choices=("block", "warn"), help="put --mode in the hook")
+    hook_install.add_argument("--force", action="store_true", help="replace a different entry")
+    hook_uninstall = hook_sub.add_parser("uninstall", help="remove the hook, and nothing else")
+    for p in (hook_install, hook_uninstall):
+        p.add_argument(
+            "--settings",
+            type=Path,
+            metavar="PATH",
+            help="settings file (default: .claude/settings.json in $CLAUDE_PROJECT_DIR, "
+            "else the nearest folder up with a .git, else here)",
+        )
+        p.add_argument("--dry-run", action="store_true", help="show the change, write nothing")
     args = parser.parse_args(argv)
     if args.command == "guard":
         return _guard(args)
+    if args.command == "hook":
+        from buckthorn import hook as hook_module  # builds on guard, which builds on this
+
+        return hook_module.command(args)
     if args.command == "mcp":
         # The SDK is an optional extra, imported here and nowhere else: every other
         # command must work without it.
@@ -217,6 +260,8 @@ def _guard(args: argparse.Namespace) -> int:
             allowlist=_load_allowlist(args.allowlist) if args.allowlist else [],
             cache_dir=args.cache_dir,
             verbose=args.verbose,
+            resolve_unpinned=args.resolve_unpinned,
+            write_allowlist=args.write_allowlist,
         )
     except (InputError, OSError, ValueError) as exc:  # an unreadable file, a bad --cache-dir
         print(f"buckthorn: {exc}", file=sys.stderr)

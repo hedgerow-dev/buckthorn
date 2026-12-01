@@ -8,6 +8,7 @@ the verdict is mapped to a decision by decide(). Nothing is cached between runs.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import time
@@ -16,14 +17,16 @@ from pathlib import Path
 
 from packaging.requirements import InvalidRequirement, Requirement
 
-from buckthorn import lock
+from buckthorn import lock, mcp_config
 from buckthorn.cli import (
     InputError,
     _apply_allowlist,
+    _baseline,
     _check_lockfile,
     _ordered,
     _package_of,
     _printable,
+    _write,
     artifacts,
     scan_file,
 )
@@ -83,11 +86,16 @@ def run(
     allowlist: list[dict[str, str]] | None = None,
     cache_dir: Path | None = None,
     verbose: bool = False,
+    resolve_unpinned: bool = False,
+    write_allowlist: Path | None = None,
 ) -> dict:
     """Read every target, apply the allowlist, and return the guard report.
 
     InputError for input that names nothing (no targets, a missing file, an
     unknown lockfile) or an unknown mode. verbose prints each download to stderr.
+    resolve_unpinned checks a spec that is not name==version at the newest release
+    on PyPI it allows. write_allowlist accepts every finding left, as
+    scan --write-allowlist does (OSError if the file cannot be written).
     """
     if not targets:
         raise InputError("nothing to guard: give a file, folder or name==version")
@@ -96,8 +104,14 @@ def run(
     started = time.monotonic()
     entries: list[tuple[str, str, str, str, Result]] = []  # (input, source, name, version, -)
     for target in targets:
-        entries.extend(_read(target, cache_dir, verbose))
-    _apply_allowlist([result for *_, result in entries], allowlist or [])
+        entries.extend(_read(target, cache_dir, verbose, resolve_unpinned))
+    results = [result for *_, result in entries]
+    _apply_allowlist(results, allowlist or [])
+    if write_allowlist:
+        accepted = _baseline(results)
+        text = json.dumps({"allow": (allowlist or []) + accepted}, indent=2) + "\n"
+        _write(write_allowlist, text)
+        _apply_allowlist(results, accepted)
     packages = []
     for given, source, name, release, result in entries:
         decision = decide(result.verdict, mode, allow_not_verified)
@@ -107,6 +121,11 @@ def run(
                 "version": release or None,
                 "input": given,
                 "source": source,
+                # The spec an unpinned input was resolved from (null when pinned): version
+                # is the newest release it allowed when checked; a later one could differ.
+                "resolved_from": given
+                if source == "pypi" and release and not _pinned(given)
+                else None,
                 "path": result.path,
                 "sha256": result.sha256 or None,
                 "verdict": result.verdict,
@@ -154,11 +173,11 @@ def is_local(target: str) -> bool:
 
 
 def _read(
-    target: str, cache_dir: Path | None, verbose: bool
+    target: str, cache_dir: Path | None, verbose: bool, resolve_unpinned: bool = False
 ) -> list[tuple[str, str, str, str, Result]]:
     """source is "file" (a local artifact or folder), "lockfile" or "pypi" (name==version)."""
     if not is_local(target):
-        return [_release(target, cache_dir)]
+        return [_release(target, cache_dir, resolve_unpinned)]
     path = Path(target)
     if path.is_dir():
         source, results = "file", [scan_file(p) for p in artifacts([path])]
@@ -174,9 +193,26 @@ def _read(
     return [(target, source, *_package_of(r), r) for r in results]
 
 
-def _release(spec: str, cache_dir: Path | None) -> tuple[str, str, str, str, Result]:
+def _pinned(spec: str) -> str:
+    """The version of name==version or name===version, else ""."""
+    try:
+        specifiers = list(Requirement(spec).specifier)
+    except InvalidRequirement:
+        return ""
+    if len(specifiers) == 1 and specifiers[0].operator == "===":
+        return specifiers[0].version
+    if len(specifiers) == 1 and specifiers[0].operator == "==":
+        return "" if "*" in specifiers[0].version else specifiers[0].version
+    return ""
+
+
+def _release(
+    spec: str, cache_dir: Path | None, resolve_unpinned: bool = False
+) -> tuple[str, str, str, str, Result]:
     """name==version, fetched from PyPI and hash-checked. Anything that cannot be
-    fetched or read is not_verified, with the reason."""
+    fetched or read is not_verified, with the reason. With resolve_unpinned, any
+    other spec is checked at the newest release on PyPI it allows, picked as an
+    MCP config's are (not yanked, no pre-release unless only those match)."""
     try:
         requirement = Requirement(spec)
     except InvalidRequirement:
@@ -185,17 +221,19 @@ def _release(spec: str, cache_dir: Path | None) -> tuple[str, str, str, str, Res
     if requirement.url:
         message = "a direct URL, not a PyPI release; not fetched"
         return spec, "pypi", name, "", lock._gap(spec, "", message)
-    specifiers = list(requirement.specifier)
-    pinned = len(specifiers) == 1 and specifiers[0].operator == "=="
-    release = specifiers[0].version if pinned else ""
-    if not pinned or "*" in release:
+    release = _pinned(spec)
+    if not release and not resolve_unpinned:
         message = "not pinned to one version (name==version), so it was not fetched or read"
         return spec, "pypi", name, "", lock._gap(spec, "", message)
     try:
-        result = lock.scan_release(name, release, cache_dir=cache_dir)
+        checked = release or mcp_config._newest(requirement, lock.fetch_url)
+        # A version chosen here skips yanked files, as pip's choice does; a pin does not.
+        result = lock.scan_release(
+            name, checked, cache_dir=cache_dir, skip_yanked=not release, match_python=True
+        )
     except lock.FetchError as exc:
-        result = lock._gap(spec, "", f"could not fetch from PyPI: {exc}")
-    return spec, "pypi", name, release, result
+        return spec, "pypi", name, release, lock._gap(spec, "", f"could not fetch from PyPI: {exc}")
+    return spec, "pypi", name, checked, result
 
 
 def _line(f) -> int | None:
@@ -237,6 +275,8 @@ def text_lines(report: dict, verbose: bool = False) -> list[str]:
         label = f"{p['name']} {p['version']}" if p["name"] and p["version"] else p["path"]
         verb = "blocked" if p["decision"] == "block" else "warning on"
         line = f"buckthorn: {verb} {label}. {p['reason']}."
+        if p["resolved_from"]:
+            line += f" {p['version']} is the newest release {p['resolved_from']} allows now."
         if p["decision"] == "block" and p["source"] == "pypi":
             line += " Buckthorn did not install it."
         lines.append(_printable(line))
