@@ -86,6 +86,35 @@ buckthorn scan --format json ./dist                # machine-readable
 Exit codes: 0 clean, 1 flagged or not_verified (`--allow-not-verified` lets
 not_verified pass), 2 a usage or input error.
 
+## Set it up with `buckthorn init`
+
+One command turns on the checks below for every lockfile in a repo:
+
+```bash
+buckthorn init            # or: buckthorn init path/to/repo
+```
+
+It finds the lockfiles the v0.3.0 Action reads (hash-pinned
+`requirements*.txt`, `uv.lock`, `poetry.lock`, `package-lock.json`,
+`npm-shrinkwrap.json`) and writes `.github/workflows/buckthorn.yml`. That
+workflow runs the Action once per lockfile: on pull requests and pushes to
+the default branch that change one, and weekly. Every action in it is pinned
+to a commit SHA. A finding fails the build, and so does anything that could
+not be fully read.
+
+- **Pre-commit.** If `.pre-commit-config.yaml` exists, init adds the hook, or
+  updates its `rev` to the release in place. It never creates the file, and
+  when the file is in a shape it cannot safely edit, it prints the lines to
+  add by hand instead.
+- **Safe to run again.** A second run changes nothing. A workflow you edited
+  by hand is not replaced: init shows the diff and exits 1. `--force`
+  replaces it, `--dry-run` shows the changes and writes nothing.
+- **Requirements without hashes** are still added, but each such line is
+  reported as not checked, which fails the build. `pip-compile
+  --generate-hashes` writes a file the check can read.
+- **Exit codes:** 0 set up or already set up, 1 the workflow file differs
+  (nothing written), 2 bad input or no supported lockfile.
+
 ## In CI
 
 The GitHub Action checks a lockfile before anything is installed. It fails
@@ -112,6 +141,10 @@ steps:
   none. Set `python-version` if your project installs with another one.
 - **Pin by SHA.** Tags are shown here for reading. For a security check, pin
   each action to a commit SHA instead, as `action.yml` does for its own steps.
+- **Download cache** (from the next release). `cache: "true"` keeps
+  downloaded artifacts between runs with `actions/cache`. Only the download
+  is saved: every cached file is checked against the lockfile's hash and
+  scanned again on every run.
 - **All inputs**, including `allowlist` and signed receipts, are in
   [action.yml](https://github.com/hedgerow-dev/buckthorn/blob/main/action.yml).
 

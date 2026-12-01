@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- `buckthorn init` sets up the existing checks for a repo: it writes a
+  workflow that runs the v0.3.0 Action on each lockfile it reads (on pull
+  requests, pushes to the default branch, and weekly, every action pinned to
+  a commit SHA), and adds the pre-commit hook to an existing
+  `.pre-commit-config.yaml`. It never replaces a hand-edited workflow without
+  `--force`; `--dry-run` writes nothing.
+- The Action takes `cache: "true"` to keep downloads between runs. Cached
+  files are still hash-checked and scanned on every run.
 - `scan` reads VS Code extensions (`.vsix`, from the Marketplace or Open VSX,
   preview): the code that runs when the extension activates (`main`,
   `browser`, `activate`, `deactivate`, bundled or not), the `vscode:uninstall`
