@@ -210,6 +210,12 @@
   - A bundled npm package is only taken from its parent's tarball when that
     tarball was hash-checked in this run, still matches, and has at most
     50,000 members.
+- The Claude Code hook reads `~` in an edited path as HOME and as
+  USERPROFILE too, so a `~/...` link to `.claude/settings.json` is denied
+  where the two differ (Git Bash on Windows).
+- `init`'s "would write" and "wrote" lines and the hook's "changed after"
+  reason print paths with `/` on every OS.
+- The test suite passes on Windows.
 
 ## 0.3.0
 

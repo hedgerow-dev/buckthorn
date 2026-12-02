@@ -918,10 +918,15 @@ def _edit(event: dict, tool: str) -> dict | None:
         return _decision(
             "deny", f"buckthorn: the {tool} call names no file it writes, so it is denied."
         )
-    expanded = os.path.expanduser(given)
-    if not os.path.isabs(expanded) and (not isinstance(cwd, str) or not cwd):
+    expanded = {os.path.expanduser(given)}
+    if given[:1] == "~" and given[1:2] in ("", "/", os.sep):
+        # Windows reads ~ as USERPROFILE, a Bash shell as HOME: they can differ.
+        for var in ("HOME", "USERPROFILE"):
+            if home := os.environ.get(var):
+                expanded.add(home + given[1:])
+    if not all(map(os.path.isabs, expanded)) and (not isinstance(cwd, str) or not cwd):
         return _decision("deny", f"buckthorn: the {tool} call has no cwd to read its path from.")
-    paths = {os.path.join(cwd or "/", p) for p in (given, expanded)}  # ~ read both ways
+    paths = {os.path.join(cwd or "/", p) for p in (given, *expanded)}  # ~ read both ways
     candidates = [c for p in paths for c in (os.path.normpath(p), os.path.realpath(p))]
     for candidate in candidates:
         name = os.path.basename(candidate).lower()
@@ -1109,7 +1114,7 @@ def _stale_lock(parsed: Parsed, cwd: Path) -> str | None:
         except OSError:
             changed = True
         if changed:
-            shown = _short(str(path.relative_to(folder)))
+            shown = _short(path.relative_to(folder).as_posix())
             return f"{shown} changed after {lockfile.name}, {tail}"
     if errors:  # the last folder os.walk tried
         return f"a folder below {lockfile.name} could not be read, {tail}"

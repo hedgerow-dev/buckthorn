@@ -352,7 +352,7 @@ def _run(root: Path, force: bool, dry_run: bool, branch: str | None, claude_hook
             changes.append((WORKFLOW, wanted))
         else:
             print(_diff(WORKFLOW, current, wanted), end="")
-            print(f"{WORKFLOW} differs from what init writes; --force replaces it")
+            print(f"{WORKFLOW.as_posix()} differs from what init writes; --force replaces it")
             conflict = True
 
     _refuse_links(root, PRECOMMIT)
@@ -380,9 +380,9 @@ def _run(root: Path, force: bool, dry_run: bool, branch: str | None, claude_hook
         if dry_run or old:
             print(_diff(rel, old, text), end="")
         if dry_run:
-            print(f"would write {rel}")
+            print(f"would write {rel.as_posix()}")
             continue
         _refuse_links(root, rel)  # again, just before writing
         lock._store(root / rel, text.encode("utf-8"))  # beside it, then renamed over it
-        print(f"wrote {rel}")
+        print(f"wrote {rel.as_posix()}")
     return 0

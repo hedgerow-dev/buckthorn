@@ -1388,6 +1388,7 @@ def test_a_stale_days_that_is_not_a_number_of_days_is_an_error(tmp_path, monkeyp
     assert main(["guard", "example-pkg==1.0"]) == 2
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows names cannot hold escapes")
 def test_sarif_notice_is_escaped(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv(osv.DIR_ENV, str(tmp_path / "osv\x1b[2J"))
     directory = malware_pypi(tmp_path)
@@ -1701,6 +1702,7 @@ def test_a_symlinked_refresh_lock_is_refused_without_o_nofollow(tmp_path, monkey
         osv.refresh(snapshot_dir(), [], {"pypi": zipped})
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows names cannot hold escapes")
 def test_error_lines_on_stderr_are_escaped(tmp_path, capsys):
     assert main(["check", str(tmp_path / "x\x1b[2J.txt")]) == 2
     assert main(["guard", str(tmp_path / "x\x1b[2J.whl")]) == 2

@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import sys
 from pathlib import Path
 
 import pytest
@@ -299,10 +300,13 @@ def test_sarif_upload_never_fails_the_build(tmp_path):
 
 
 def test_paths_that_read_as_options_or_hide_spaces_are_skipped(tmp_path):
-    root = _repo(tmp_path, {"-h/uv.lock": "", "a /uv.lock": "", " b/uv.lock": "", "ok/uv.lock": ""})
+    names = [" b/uv.lock", "-h/uv.lock", "a /uv.lock"]
+    if sys.platform == "win32":
+        names.remove("a /uv.lock")  # Windows cannot make a name ending in a space
+    root = _repo(tmp_path, {**dict.fromkeys(names, ""), "ok/uv.lock": ""})
     found, skipped = init.find_lockfiles(root)
     assert found == ["ok/uv.lock"]
-    assert sorted(rel for rel, _ in skipped) == [" b/uv.lock", "-h/uv.lock", "a /uv.lock"]
+    assert sorted(rel for rel, _ in skipped) == names
     assert all("starts with -" in why for _, why in skipped)
 
 
