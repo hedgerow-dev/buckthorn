@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- The README is a short how-to. The previous, longer text is in
+  [docs/guide.md](docs/guide.md).
+
 ## 0.4.0 - 2026-12-02
 
 **Behaviour changes that can fail an existing CI run:**
