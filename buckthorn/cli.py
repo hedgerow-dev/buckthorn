@@ -99,6 +99,30 @@ def main(argv: list[str] | None = None) -> int:
     hub.add_argument("repo", nargs="+", help="org/name, or org/name@commit to pin it")
     _add_report_arguments(hub)
     sub.add_parser("mcp", help="run a stdio MCP server so a coding agent can check packages")
+    setup = sub.add_parser(
+        "init",
+        help="turn on the GitHub Action (and an existing pre-commit config) for a repo's lockfiles",
+        description="Write .github/workflows/buckthorn.yml to run the Buckthorn Action on each "
+        "lockfile it reads, and add the hook to an existing .pre-commit-config.yaml.",
+        epilog="exit codes: 0 set up or already set up, 1 the workflow file differs from "
+        "what init writes and --force was not given (nothing written), 2 bad input, no "
+        "supported lockfile, or a symlink in the way. An existing pre-commit hook's rev "
+        "is updated in place.",
+    )
+    setup.add_argument(
+        "path", type=Path, nargs="?", default=Path("."), help="the repo root (default: here)"
+    )
+    setup.add_argument("--force", action="store_true", help="replace a workflow that differs")
+    setup.add_argument("--dry-run", action="store_true", help="show the changes, write nothing")
+    setup.add_argument(
+        "--branch", help="default branch for the push trigger (default: origin's HEAD, else main)"
+    )
+    setup.add_argument(
+        "--claude-hook",
+        action="store_true",
+        help="also add the Claude Code hook to .claude/settings.json (as buckthorn hook "
+        "install); then no lockfile is not an error, and the exit code is the worse of the two",
+    )
     guard = sub.add_parser(
         "guard",
         help="allow, warn or block packages, from what scan and check find",
@@ -182,31 +206,13 @@ def main(argv: list[str] | None = None) -> int:
             "else the nearest folder up with a .git, else here)",
         )
         p.add_argument("--dry-run", action="store_true", help="show the change, write nothing")
-    setup = sub.add_parser(
-        "init",
-        help="turn on the GitHub Action (and an existing pre-commit config) for a repo's lockfiles",
-        description="Write .github/workflows/buckthorn.yml to run the Buckthorn Action on each "
-        "lockfile it reads, and add the hook to an existing .pre-commit-config.yaml.",
-        epilog="exit codes: 0 set up or already set up, 1 the workflow file differs from "
-        "what init writes and --force was not given (nothing written), 2 bad input, no "
-        "supported lockfile, or a symlink in the way. An existing pre-commit hook's rev "
-        "is updated in place.",
-    )
-    setup.add_argument(
-        "path", type=Path, nargs="?", default=Path("."), help="the repo root (default: here)"
-    )
-    setup.add_argument("--force", action="store_true", help="replace a workflow that differs")
-    setup.add_argument("--dry-run", action="store_true", help="show the changes, write nothing")
-    setup.add_argument(
-        "--branch", help="default branch for the push trigger (default: origin's HEAD, else main)"
-    )
-    setup.add_argument(
-        "--claude-hook",
-        action="store_true",
-        help="also add the Claude Code hook to .claude/settings.json (as buckthorn hook "
-        "install); then no lockfile is not an error, and the exit code is the worse of the two",
-    )
     args = parser.parse_args(argv)
+    if args.command == "guard":
+        return _guard(args)
+    if args.command == "hook":
+        from buckthorn import hook as hook_module  # builds on guard, which builds on this
+
+        return hook_module.command(args)
     if args.command == "init":
         return init.run(
             args.path,
@@ -215,12 +221,6 @@ def main(argv: list[str] | None = None) -> int:
             branch=args.branch,
             claude_hook=args.claude_hook,
         )
-    if args.command == "guard":
-        return _guard(args)
-    if args.command == "hook":
-        from buckthorn import hook as hook_module  # builds on guard, which builds on this
-
-        return hook_module.command(args)
     if args.command == "mcp":
         # The SDK is an optional extra, imported here and nowhere else: every other
         # command must work without it.
