@@ -69,6 +69,20 @@ def make_sdist(tmp_path: Path):
     return _make
 
 
+@pytest.fixture
+def symlink():
+    """symlink(link, to): make link point at to, or skip where links cannot be made.
+    directory=True for a link to a folder that does not exist (Windows needs it)."""
+
+    def _link(link: Path, to: Path, directory: bool = False) -> None:
+        try:
+            link.symlink_to(to, target_is_directory=directory or to.is_dir())
+        except (OSError, NotImplementedError) as exc:
+            pytest.skip(f"cannot make a symlink here: {exc}")
+
+    return _link
+
+
 @pytest.fixture(autouse=True)
 def no_osv_snapshot(tmp_path_factory, monkeypatch):
     """Each test sees an empty OSV snapshot folder, never one in this user's cache."""

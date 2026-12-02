@@ -1737,3 +1737,72 @@ def test_an_entry_larger_than_its_zip_header_says_is_never_kept(tmp_path, monkey
     monkeypatch.setattr(zipfile.ZipFile, "open", generous)
     osv.build({"pypi": (path, "file", None)}, snapshot_dir())
     assert osv.Snapshot(snapshot_dir()).ecosystems["pypi"]["oversized"] == 1
+
+
+# guard's npm: targets and --resolve-unpinned, looked up at the version that would be fetched.
+
+
+def _registry(name: str, version: str, tags: dict | None = None) -> tuple[dict[str, bytes], str]:
+    data = _tgz(name, version)
+    url = f"https://registry.npmjs.org/{name}/-/{name}-{version}.tgz"
+    dist = {"tarball": url, "integrity": _integrity(data)}
+    document = {"versions": {version: {"dist": dist}}, "dist-tags": tags or {"latest": version}}
+    index = f"https://registry.npmjs.org/{name}"
+    return {index: json.dumps(document).encode(), url: data}, url
+
+
+@pytest.mark.parametrize("target", ["npm:demo-lib@1.0.0", "npm:demo-lib"])
+def test_guard_looks_up_an_npm_target_at_its_version_before_fetching_it(
+    tmp_path, monkeypatch, capsys, target
+):
+    files, tarball = _registry("demo-lib", "1.0.0")
+    build(tmp_path, npm={"MAL-2026-2.json": advisory("MAL-2026-2", "npm", "demo-lib", ["1.0.0"])})
+    fetched = serve(monkeypatch, files)
+    assert main(["guard", "--json", target]) == 1
+    report = _json(capsys)
+    assert _osv_rules(report) == [("demo-lib-1.0.0.tgz", "MAL-2026-2")]
+    assert report["packages"][0]["decision"] == "block"
+    assert tarball not in fetched  # the registry document was read, the tarball was not
+
+
+def test_guard_npm_target_with_a_snapshot_and_no_hit_is_unchanged(tmp_path, monkeypatch, capsys):
+    files, _ = _registry("demo-lib", "1.0.0")
+    build(tmp_path, npm={"MAL-2026-2.json": advisory("MAL-2026-2", "npm", "other", ["1.0.0"])})
+    serve(monkeypatch, files)
+    assert main(["guard", "--json", "npm:demo-lib@1.0.0"]) == 0
+    assert _osv_rules(_json(capsys)) == []
+
+
+def test_resolve_unpinned_looks_up_the_version_it_chose(tmp_path, make_wheel, monkeypatch, capsys):
+    build(
+        tmp_path,
+        pypi={"MAL-2026-3.json": advisory("MAL-2026-3", "PyPI", "Example_Pkg", ["1.1"])},
+    )
+    wheels = {
+        v: make_wheel({"example_pkg/a.py": ""}, f"example_pkg-{v}-py3-none-any.whl")
+        for v in ("1.0", "1.1")
+    }
+    responses: dict[str, bytes] = {}
+    releases = {}
+    for version, wheel in wheels.items():
+        data = wheel.read_bytes()
+        url = f"{FILES}/example_pkg-{version}-py3-none-any.whl"
+        entry = {"filename": url.rsplit("/", 1)[-1], "url": url, "yanked": False}
+        entry["digests"] = {"sha256": hashlib.sha256(data).hexdigest()}
+        responses[url] = data
+        responses[f"https://pypi.org/pypi/example-pkg/{version}/json"] = json.dumps(
+            {"urls": [entry]}
+        ).encode()
+        releases[version] = [entry]
+    responses["https://pypi.org/pypi/example-pkg/json"] = json.dumps(
+        {"releases": releases}
+    ).encode()
+    fetched = serve(monkeypatch, responses)
+    assert main(["guard", "--json", "--resolve-unpinned", "example-pkg"]) == 1
+    report = _json(capsys)
+    (package,) = report["packages"]
+    assert (package["version"], package["resolved_from"]) == ("1.1", "example-pkg")
+    assert [f["rule"] for f in package["findings"]] == [osv.RULE]
+    assert not any(u.endswith("example_pkg-1.1-py3-none-any.whl") for u in fetched)
+    # An older release the spec allows is not flagged: the lookup is for 1.0 then.
+    assert main(["guard", "--json", "--resolve-unpinned", "example-pkg<1.1"]) == 0

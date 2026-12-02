@@ -3,6 +3,8 @@ hf <repo>, guard, osv refresh|status.
 
 Exit codes: 0 clean, 1 flagged (or not_verified, unless --allow-not-verified),
 2 a usage or input error. guard: 0 allow, 1 block, 2 a usage or input error, 3 warn.
+hook install/uninstall: 0 done or nothing to do, 1 a different entry is there, 2 bad input.
+hook claude: always 0, with its decision on stdout.
 """
 
 from __future__ import annotations
@@ -22,7 +24,7 @@ from datetime import UTC, datetime
 from importlib.metadata import version
 from pathlib import Path
 
-from buckthorn import hf, lock, mcp_config, osv
+from buckthorn import hf, init, lock, mcp_config, osv
 from buckthorn.env import scan_env
 from buckthorn.findings import COVERAGE_RULE_IDS, Finding, Result, Severity, new_findings
 from buckthorn.scan import CALL_TIME, SCAN_SUFFIXES, scan_artifact, split_artifact_name
@@ -98,6 +100,30 @@ def main(argv: list[str] | None = None) -> int:
     hub.add_argument("repo", nargs="+", help="org/name, or org/name@commit to pin it")
     _add_report_arguments(hub)
     sub.add_parser("mcp", help="run a stdio MCP server so a coding agent can check packages")
+    setup = sub.add_parser(
+        "init",
+        help="turn on the GitHub Action (and an existing pre-commit config) for a repo's lockfiles",
+        description="Write .github/workflows/buckthorn.yml to run the Buckthorn Action on each "
+        "lockfile it reads, and add the hook to an existing .pre-commit-config.yaml.",
+        epilog="exit codes: 0 set up or already set up, 1 the workflow file differs from "
+        "what init writes and --force was not given (nothing written), 2 bad input, no "
+        "supported lockfile, or a symlink in the way. An existing pre-commit hook's rev "
+        "is updated in place.",
+    )
+    setup.add_argument(
+        "path", type=Path, nargs="?", default=Path("."), help="the repo root (default: here)"
+    )
+    setup.add_argument("--force", action="store_true", help="replace a workflow that differs")
+    setup.add_argument("--dry-run", action="store_true", help="show the changes, write nothing")
+    setup.add_argument(
+        "--branch", help="default branch for the push trigger (default: origin's HEAD, else main)"
+    )
+    setup.add_argument(
+        "--claude-hook",
+        action="store_true",
+        help="also add the Claude Code hook to .claude/settings.json (as buckthorn hook "
+        "install); then no lockfile is not an error, and the exit code is the worse of the two",
+    )
     guard = sub.add_parser(
         "guard",
         help="allow, warn or block packages, from what scan and check find",
@@ -115,7 +141,7 @@ def main(argv: list[str] | None = None) -> int:
         "target",
         nargs="+",
         help="a wheel, sdist or ./folder (as scan), a lockfile or MCP config (as check), "
-        "or name==version from PyPI",
+        "name==version from PyPI, or npm:name@version (or @tag) from the npm registry",
     )
     guard.add_argument(
         "--mode",
@@ -134,11 +160,54 @@ def main(argv: list[str] | None = None) -> int:
         metavar="FILE",
         help="JSON file of findings you have reviewed and accept, each with a reason",
     )
+    guard.add_argument(
+        "--write-allowlist",
+        type=Path,
+        metavar="FILE",
+        help="accept every finding of this run: write it to FILE (with any --allowlist "
+        "entries), pinned to its version. Review the file before you commit it",
+    )
+    guard.add_argument(
+        "--resolve-unpinned",
+        action="store_true",
+        help="check a spec without ==version at the newest release on PyPI it allows "
+        "(default: not_verified). A later release could differ",
+    )
+    guard.add_argument(
+        "--max-extra-deps",
+        type=int,
+        metavar="N",
+        help="an input error (JSON: too_many) when extras add more than N dependencies in all",
+    )
     guard.add_argument("--cache-dir", type=Path, metavar="DIR", help="keep downloads here")
     _add_osv_arguments(guard)
     guard.add_argument("--json", action="store_true", help="print the decision as JSON")
     guard.add_argument("-f", "--format", choices=("text", "json"), default="text")
     guard.add_argument("-v", "--verbose", action="store_true", help="say what was checked")
+    hook = sub.add_parser(
+        "hook", help="a Claude Code hook that checks pip and uv installs before they run"
+    )
+    hook_sub = hook.add_subparsers(dest="hook_command", required=True)
+    claude = hook_sub.add_parser(
+        "claude", help="read a PreToolUse event on stdin and answer it (Claude Code runs this)"
+    )
+    claude.add_argument("--mode", choices=("block", "warn"), help="passed to guard")
+    claude.add_argument("--allow-not-verified", action="store_true", help="passed to guard")
+    hook_install = hook_sub.add_parser(
+        "install", help="add the hook to this project's .claude/settings.json"
+    )
+    hook_install.add_argument("--mode", choices=("block", "warn"), help="put --mode in the hook")
+    hook_install.add_argument("--force", action="store_true", help="replace a different entry")
+    hook_uninstall = hook_sub.add_parser("uninstall", help="remove the hook, and nothing else")
+    for p in (hook_install, hook_uninstall):
+        p.add_argument(
+            "--settings",
+            type=Path,
+            metavar="PATH",
+            help="settings file (default: .claude/settings.json in $CLAUDE_PROJECT_DIR, "
+            "else the nearest folder up with a .git, else here)",
+        )
+        p.add_argument("--dry-run", action="store_true", help="show the change, write nothing")
     snapshot = sub.add_parser(
         "osv", help="an optional, offline snapshot of OSV's known malicious packages (MAL-*)"
     )
@@ -173,6 +242,18 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.command == "guard":
         return _guard(args)
+    if args.command == "hook":
+        from buckthorn import hook as hook_module  # builds on guard, which builds on this
+
+        return hook_module.command(args)
+    if args.command == "init":
+        return init.run(
+            args.path,
+            force=args.force,
+            dry_run=args.dry_run,
+            branch=args.branch,
+            claude_hook=args.claude_hook,
+        )
     if args.command == "osv":
         return _osv(args)
     if args.command == "mcp":
@@ -267,6 +348,9 @@ def _guard(args: argparse.Namespace) -> int:
                 allowlist=allowlist,
                 cache_dir=args.cache_dir,
                 verbose=args.verbose,
+                resolve_unpinned=args.resolve_unpinned,
+                write_allowlist=args.write_allowlist,
+                max_extra_deps=args.max_extra_deps,
                 osv_state=osv_state,
             )
     # An unreadable file, a bad --cache-dir, an OSV snapshot in use that cannot be
@@ -275,6 +359,8 @@ def _guard(args: argparse.Namespace) -> int:
         print(_printable(f"buckthorn: {exc}"), file=sys.stderr)
         if as_json:
             error = {"schema_version": guard.SCHEMA_VERSION, "error": str(exc)}
+            if isinstance(exc, guard.TooMany):
+                error["too_many"] = True
             print(json.dumps(error | ({"osv": osv_state.to_json()} if osv_state else {})))
         return 2
     if report["osv"]["message"] and not as_json:  # on stderr: stdout stays empty on allow
@@ -429,7 +515,7 @@ def _load_allowlist(path: Path) -> list[dict[str, str]]:
     """Entries of {"allow": [...]}: rule and package required, file and version optional,
     and a reason always. Coverage gaps cannot be allowed: they mean nothing was read."""
     try:
-        entries = json.loads(path.read_text(encoding="utf-8"))["allow"]
+        entries = json.loads(lock.read_lockfile_text(path))["allow"]
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise InputError(f"allowlist {path}: {exc}") from exc
     if not isinstance(entries, list):
@@ -609,7 +695,7 @@ def _check_lockfile(
         # A lockfile by name is never read as an MCP config: an "mcpServers" key
         # added to one must not turn it into an empty config that passes.
         is_lock = path.name in lock.NPM_LOCKFILES + lock.NUGET_LOCKFILES
-        servers = None if is_lock else mcp_config.servers(path.read_text(encoding="utf-8"))
+        servers = None if is_lock else mcp_config.servers(lock.read_lockfile_text(path))
         if servers is not None:
             results = mcp_config.check(servers, cache_dir=cache_dir, progress=progress)
         else:
@@ -620,7 +706,7 @@ def _check_lockfile(
                 progress=progress,
                 known_malware=known_malware,
             )
-    except (ValueError, UnicodeDecodeError) as exc:  # unknown name, or TOML that will not parse
+    except (ValueError, OSError) as exc:  # unknown name, TOML that will not parse, unreadable
         raise InputError(f"{path}: {exc}") from exc
     for result in results:
         result.source = str(path)
@@ -704,11 +790,13 @@ def artifacts(targets: list[Path]) -> list[Path]:
 def scan_file(path: Path) -> Result:
     if path.is_dir():
         return hf.scan_folder(path)
-    digest = hashlib.sha256()
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(1 << 20), b""):
-            digest.update(chunk)
-    return Result(str(path), digest.hexdigest(), scan_artifact(path))
+    # Read once, capped: the bytes hashed are the bytes scanned.
+    try:
+        data = lock._read_capped(path, lock.MAX_DOWNLOAD_BYTES)
+    except (OSError, ValueError) as exc:
+        gap = Finding("BKT-SKIP-001", f"could not read: {exc}", Severity.INFO, str(path))
+        return Result(str(path), "", [gap])
+    return Result(str(path), hashlib.sha256(data).hexdigest(), scan_artifact(path, data))
 
 
 def _overall(results: list[Result]) -> str:

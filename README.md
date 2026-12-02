@@ -86,6 +86,43 @@ buckthorn scan --format json ./dist                # machine-readable
 Exit codes: 0 clean, 1 flagged or not_verified (`--allow-not-verified` lets
 not_verified pass), 2 a usage or input error.
 
+## Set it up with `buckthorn init`
+
+One command turns on the checks below for every lockfile in a repo:
+
+```bash
+buckthorn init            # or: buckthorn init path/to/repo
+```
+
+It finds the lockfiles the v0.3.0 Action reads (hash-pinned
+`requirements*.txt`, `uv.lock`, `poetry.lock`, `package-lock.json`,
+`npm-shrinkwrap.json`) and writes `.github/workflows/buckthorn.yml`. That
+workflow runs the Action once per lockfile: on pull requests and pushes to
+the default branch that change one, and weekly. Every action in it is pinned
+to a commit SHA. A finding fails the build, and so does anything that could
+not be fully read.
+
+- **Pre-commit.** If `.pre-commit-config.yaml` exists, init adds the hook, or
+  updates its `rev` to the release in place. It never creates the file, and
+  when the file is in a shape it cannot safely edit, it prints the lines to
+  add by hand instead.
+- **Safe to run again.** A second run changes nothing. A workflow you edited
+  by hand is not replaced: init shows the diff and exits 1. `--force`
+  replaces it, `--dry-run` shows the changes and writes nothing.
+- **Requirements without hashes** are still added, but each such line is
+  reported as not checked, which fails the build. `pip-compile
+  --generate-hashes` writes a file the check can read.
+- **Exit codes:** 0 set up or already set up, 1 the workflow file differs
+  (nothing written), 2 bad input or no supported lockfile.
+- **Claude Code hook.** `buckthorn init --claude-hook` also adds the
+  [Claude Code hook](#in-claude-code-best-effort-hook) to the repo's
+  `.claude/settings.json`, as `buckthorn hook install` does, with the same
+  `--dry-run` and `--force`. A second run says "already set up". With
+  `--claude-hook`, a repo with no lockfile only gets a note (the hook is
+  still added), and the exit code is the worse of the two parts. Bad input
+  (a bad `--branch`, a symlink in the way, a file that is not UTF-8) exits 2
+  and writes neither.
+
 ## In CI
 
 The GitHub Action checks a lockfile before anything is installed. It fails
@@ -112,6 +149,10 @@ steps:
   none. Set `python-version` if your project installs with another one.
 - **Pin by SHA.** Tags are shown here for reading. For a security check, pin
   each action to a commit SHA instead, as `action.yml` does for its own steps.
+- **Download cache** (from the next release). `cache: "true"` keeps
+  downloaded artifacts between runs with `actions/cache`. Only the download
+  is saved: every cached file is checked against the lockfile's hash and
+  scanned again on every run.
 - **All inputs**, including `allowlist` and signed receipts, are in
   [action.yml](https://github.com/hedgerow-dev/buckthorn/blob/main/action.yml).
 
@@ -142,12 +183,14 @@ repos:
 
 `buckthorn guard` turns the verdict into one decision, for scripts and
 hooks that have to say yes or no. It reads the same inputs as `scan` and
-`check`, plus `name==version` from PyPI, and adds no new checks.
+`check`, plus `name==version` from PyPI and `npm:name@version` from the npm
+registry, and adds no new checks.
 
 ```bash
 buckthorn guard example_pkg-1.0-py3-none-any.whl
 buckthorn guard uv.lock
 buckthorn guard example-pkg==1.0 --json
+buckthorn guard npm:@demo/pkg@1.0.0
 ```
 
 | Verdict | `--mode block` (default) | `--mode warn` |
@@ -173,12 +216,374 @@ buckthorn guard example-pkg==1.0 --json
   many were checked and names each download on stderr). `--json` (or
   `--format json`) has a `schema_version`, `tool`, `version`, the overall
   `decision` and its `reason` (null on allow), and per package the `name`,
-  `version`, `source` (`file`, `lockfile` or `pypi`), `verdict`, `decision`,
+  `version`, `source` (`file`, `lockfile`, `pypi` or `npm`), `verdict`, `decision`,
   `reason`, `findings`, and `allowed` (allowlisted findings, each with its
   reason). On an input error it prints `{"schema_version": 1, "error": ...}`
   and exits 2.
 - Every run reads again. Only downloads are kept, with `--cache-dir`, and
   they are hash-checked on every read.
+- **Unpinned specs:** `--resolve-unpinned` checks `name` or `name>=1` at the
+  newest release on PyPI the spec allows (not yanked, no pre-release unless
+  only those match). The JSON says which in `version` and `resolved_from`.
+  A later release could differ. Without the flag they stay `not_verified`.
+  The choice uses Buckthorn's own Python, which can differ from your
+  project's.
+- **Accepting a finding:** `--write-allowlist FILE` works as it does for
+  `scan` and `check`.
+- **npm:** `npm:name@1.2.3`, `npm:name@tag`, `npm:name` (the `latest` tag)
+  and `npm:@scope/name@...`. The tarball is fetched from registry.npmjs.org
+  only and checked against the registry's `integrity` (sha512), else its
+  `shasum`, before it is read, then scanned as `scan` reads a `.tgz`. A
+  semver range, a fetch that fails and a version that is not there are
+  `not_verified`. In the JSON, `source` is `npm`, and `resolved_from` names
+  the input when a tag picked the version.
+- **Extras:** `name[extra]` also checks each direct dependency the extras
+  add on this Python, as an unpinned spec. In the JSON each one has
+  `required_by`, the spec that added it (null otherwise). Their own
+  dependencies are not followed. `--max-extra-deps N` makes more than N of
+  them an input error, with `"too_many": true` in the JSON.
+
+## In Claude Code (best-effort hook)
+
+A PreToolUse hook. When Claude Code is about to run a plain `pip install`,
+`uv add`, `npm install`, `npx` or `claude mcp add` (the full list is below),
+the hook runs `guard` on the named packages first and denies the call if
+guard blocks. A second entry stops Claude's file-editing tools from writing
+the allowlist or Claude Code's settings.
+
+```bash
+buckthorn hook install            # writes .claude/settings.json in this project
+buckthorn hook install --dry-run  # shows the change, writes nothing
+buckthorn hook uninstall          # removes only this entry
+```
+
+The file is `.claude/settings.json` in `$CLAUDE_PROJECT_DIR` if set, else
+in the nearest folder up that has a `.git`, else in the current folder. The
+command prints the path it used. `--settings PATH` picks another file.
+
+It adds these two entries, and keeps everything else in the file:
+
+```json
+{"matcher": "Bash", "hooks": [{"type": "command", "command": "buckthorn hook claude",
+  "timeout": 120, "onFailure": "block"}]},
+{"matcher": "Edit|Write|MultiEdit|NotebookEdit", "hooks": [{"type": "command",
+  "command": "buckthorn hook claude", "timeout": 30, "onFailure": "block"}]}
+```
+
+An older install with only the Bash entry is upgraded by `buckthorn hook
+install`, no `--force` needed. `buckthorn init --claude-hook` installs it
+too.
+
+This is a speed bump for one coding agent. It is not a sandbox and not
+install-time enforcement: anything Claude runs another way, and anything you
+run yourself, goes past it. The real check of the resolved tree is still
+`buckthorn check` on your lockfile in CI (the GitHub Action above).
+
+**What it checks.** One command, no shell operators, in one of these forms,
+with or without a path (`.venv/bin/pip`, `/usr/bin/python3`):
+
+| Command | Then |
+|---|---|
+| `pip install`, `pip3 install`, `pip3.12 install` | PyPI specs, `-r FILE`, the pip flags below |
+| `python -m pip install`, `python3 -m pip install`, `python3.12 -m pip install` | the same |
+| `uv pip install`, `uv add`, `uv tool install` | the same (`--requirements FILE` too) |
+| `poetry add`, `pdm add`, `pipenv install` | PyPI specs, `--dev`/`-D`/`-d`, `--group`/`-G NAME` (poetry, pdm) |
+| `npm install`, `npm i`, `npm add` | npm specs, `-D`/`--save-dev`, `-E`/`--save-exact`, `-O`/`--save-optional`, `-g`/`--global`, `--no-save`, `--silent`/`-s`, `--no-fund`, `--no-audit` |
+| `pnpm add` | npm specs, `-D`, `-g`, `-E` |
+| `yarn add` | npm specs, `-D`/`--dev`, `-E`/`--exact` |
+| `bun add` | npm specs, `-d`/`-D`/`--dev`, `-E`/`--exact` |
+| `npx [-y] [-p SPEC]... CMD [args]` | the `-p` packages, else `CMD` as the package. With `-p`, `CMD` must be named exactly like one of the `-p` packages (`npx -p @demo/cli cli`) and must not be a program already on `PATH`; anything else (a path, a shell, `node`, `perl`, an installer) is not checked, and so is inline code (`-e`, `-c`, `-Ic`, `--eval`) or an installer or wrapper word in its arguments |
+| `bunx SPEC [args]`, `pnpm dlx SPEC [args]`, `yarn dlx SPEC [args]` | that package |
+| `claude mcp add [-s S] [-e K=V]... [-t stdio] NAME -- CMD [args]` | the server's package, when `CMD` is `uvx`, `uv tool run`, `uv run --with`, `pipx run`, `npx`, `bunx` or `pnpm dlx` |
+
+PyPI specs are `name`, `name==1.0`, `"name>=1"` and `"name[extra]"`, each
+package named once. The pip flags are `-U`/`--upgrade`, `-q`/`--quiet`,
+`-v`/`--verbose`, `--user`, `--no-cache-dir`, `--no-cache`, `--no-deps`,
+`--force-reinstall`, `--reinstall`, `--break-system-packages`, `--system`,
+`--dev`. Quote ranges and extras: an unquoted `>` or `[` is shell syntax. A
+spec without `==` is checked at the newest release it allows today
+(`guard --resolve-unpinned`), and the message names that version.
+
+npm specs are `name`, `name@1.2.3`, `name@tag` and `@scope/name[@...]`. No
+version means the `latest` tag. A tag is checked at the version it points
+to today. A semver range (`^1`, `~1.2`, `1.x`, `>=1`, `v1`, `vx`) is not
+checked: there is no range resolver yet. Neither is a name ending in
+`.tgz` or `.tar`, which npm installs as a local file. Each tarball comes from registry.npmjs.org
+only and is checked against the registry's sha512 `integrity` before it is
+read, as `check` does for a `package-lock.json`. The sha1 `shasum` is used
+only when there is no `integrity` at all; an `integrity` with no sha512 is
+not verified.
+
+**Extras** (`"name[fast]"`) are checked: the package, and each direct
+dependency the extras add on this Python (its `Requires-Dist` with an
+`extra == "fast"` marker), at the newest release that dependency allows.
+The message says which package pulled one in. Extras that constrain one
+dependency more than once (`demo-lib<2` and `demo-lib!=1.9`) are not
+verified: pip joins the ranges, and could pick a version neither alone does.
+The same goes across one call: a package named as a spec and also added by
+another spec's extras, or added by two specs' extras, in different ways
+(`'example-pkg[fast]' 'demo-lib==1.2'` where the extra asks for
+`demo-lib>=1`) is not verified.
+
+**Requirements files** (`-r FILE`, several allowed, with or without plain
+specs) are read from the session's working directory. A file where every
+line has `--hash` is checked exactly as `buckthorn check` checks it. Other
+lines (`name==1.0` or `name>=1` with no hash) are checked as specs. The
+message says which file a package came from. Not checked: a file outside
+the project, a path with a `..` in it, a symlink or a path through a
+symlinked folder, anything but a
+regular file, a file that cannot be read, a hash-pinned file named like an
+archive (`requirements.zip`), `-e`, `-r` or `-c` inside it, any option line
+(`--index-url`, `-f` and the like), an option after a spec
+(`--config-settings`, `--global-option`), a `--hash` other than sha256,
+`${VAR}` anywhere, a comment line ending in `\`, URLs and local paths, and a
+mix of hashed and unhashed lines.
+
+**Size cap.** One call checks at most 40 packages, counting requirements
+lines and the dependencies extras add. More is not checked, and the message
+says to run `buckthorn check FILE` or rely on the CI check.
+`BUCKTHORN_HOOK_MAX_PACKAGES` changes the cap, from 1 to 100.
+
+| Also in the command | Read as |
+|---|---|
+| the same package twice, `'demo-lib<2' 'demo_lib!=1.9'`, also across `-r` files | not checked |
+| `pip3.11` or `python3.11` when Buckthorn runs on another Python | not checked |
+
+**What it does not check.** Anything else that looks like an install is
+"not checked": chained or piped commands (`&&`, `;`, `|`), `$(...)`,
+backticks, redirections, `sudo`, `env`, `VAR=value` before the command,
+`bash -c`, `eval`, `xargs`, `-e`, `-c`, local paths and `.whl` files, URLs
+and `git+` specs, `--index-url` and other indexes, `--pre`, any other flag,
+npm `git+`, `github:`, `file:`, `npm:` aliases, tarball URLs, local folders,
+workspaces (`-w`), `--registry`, `npm exec`, `claude mcp add-json`,
+`add-from-claude-desktop`, `claude mcp` with an option before `add`, an
+HTTP or SSE MCP server, a server run by docker or a local script, a server
+`-e` that sets `PATH`, `HOME`, `XDG_CONFIG_HOME`, `NODE_OPTIONS`,
+`NODE_PATH`, a proxy or TLS variable (`HTTP_PROXY`, `HTTPS_PROXY`,
+`ALL_PROXY`, `NODE_TLS_REJECT_UNAUTHORIZED`, `NODE_EXTRA_CA_CERTS`,
+`SSL_CERT_FILE`, `SSL_CERT_DIR`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`), or
+a Python, uv, pip, npm, pnpm, yarn or bun variable (in any case), a uvx, uv
+or pipx server with `--python` other than Buckthorn's own Python, or with an
+option that changes which file is installed or how it is built
+(`--no-binary`, `--no-binary-package`, `--no-build`, `--no-build-isolation`,
+`--python-platform`, `-C`/`--config-setting`, `--index-strategy`,
+`--allow-insecure-host`, `-b`/`--build-constraints`, `--keyring-provider`)
+or one this hook does not know, an option whose value starts with `-`, and
+other installers (pipx,
+uvx, conda, rye, pixi, hatch). Messages never show `-e` values, option
+values or credentials: a URL shows only its scheme and host.
+
+An install is also not checked when the tool could take it from somewhere
+else than the release guard reads:
+
+- Any `PIP_*` or `UV_*` variable in Claude Code's environment, except
+  `PIP_DISABLE_PIP_VERSION_CHECK`, `PIP_NO_COLOR`, `PIP_PROGRESS_BAR`,
+  `PIP_QUIET`, `PIP_NO_INPUT`, `PIP_CACHE_DIR`, `PIP_NO_CACHE_DIR`,
+  `PIP_REQUIRE_VIRTUALENV`, `PIP_ROOT_USER_ACTION`, `UV_CACHE_DIR`,
+  `UV_NO_CACHE`, `UV_COLOR`, `UV_NO_PROGRESS`, `UV_PYTHON_INSTALL_DIR`,
+  `UV_TOOL_DIR`, `UV_TOOL_BIN_DIR`, `UV_LINK_MODE` and `UV_CONCURRENT_*`.
+  The message names the variable, never its value.
+- For every tool, a proxy or TLS variable in Claude Code's environment, in
+  any case: the same list as for `claude mcp add -e` above. A proxy set for
+  a whole machine therefore makes every install not checked.
+- A `pip.conf`, `uv.toml` or `.uv.toml` in the working directory or any
+  folder above it up to the project root (`$CLAUDE_PROJECT_DIR`, else the
+  git root). The other config files below are looked for in the same
+  folders.
+- An index, `find-links`, constraint, `pre`, `no-binary`, `only-binary`,
+  `prefer-binary`, `proxy`, `trusted-host`, `cert` or `config-settings` in
+  your own `~/.config/pip/pip.conf`, `~/.pip/pip.conf`,
+  `~/Library/Application Support/pip/pip.conf` or
+  `$XDG_CONFIG_HOME/pip/pip.conf`, or in the `pip.conf` of the environment
+  pip runs in (`$VIRTUAL_ENV/pip.conf`, or `.venv/pip.conf` for
+  `.venv/bin/pip`, `~/venv/pip.conf` for `~/venv/bin/pip`). An index or other source setting in
+  `~/.config/uv/uv.toml` or `$XDG_CONFIG_HOME/uv/uv.toml`. The message
+  names the file, never what is in it.
+- For uv, a `pyproject.toml` there whose `[tool.uv]` sets `index`,
+  `index-url`, `extra-index-url`, `find-links`, `sources`, `prerelease`,
+  `resolution`, `exclude-newer`, `constraint-dependencies`,
+  `override-dependencies`, `no-binary`, `no-binary-package`,
+  `no-build-isolation`, `no-build-isolation-package`, `index-strategy`,
+  `config-settings`, `allow-insecure-host` or `pip`, or that cannot be read
+  (a FIFO, a symlink, over 1 MB, not TOML, or nested too deeply). The same
+  goes for a `Pipfile`.
+- A file or folder in the working directory with the same name as a spec's
+  package, with or without extras or a version (pip reads `demo-lib[fast]`
+  as `./demo-lib` when that is there).
+- For poetry and pdm, a `poetry.toml`, `pdm.toml` or `.pdm.toml`, a
+  `[tool.poetry]` `source`, a `[tool.pdm]` `source` or `resolution`, or any
+  `POETRY_*` or `PDM_*` variable. For pipenv, a `Pipfile` source other than
+  PyPI, or any `PIPENV_*` variable.
+- For npm, pnpm, yarn and bun, any `NPM_CONFIG_*`/`npm_config_*`,
+  `PNPM_CONFIG_*`, `YARN_*` or `BUN_CONFIG_*` variable. An `.npmrc` or
+  `.yarnrc` with any setting beyond a short safe-list (`save-exact`, `save`,
+  `save-prefix`, `fund`, `audit`, `progress`, `loglevel`, `engine-strict`,
+  `package-lock`, `update-notifier`, `color`, `email`, `prefix`, `cache`,
+  `init-*`, and the
+  login line for registry.npmjs.org): a registry, a scoped registry, `tag`
+  and `before` all count. A `.yarnrc.yml` with any line but a plain
+  top-level `key: value` whose key is on a short safe-list (`nodeLinker`,
+  `enableTelemetry`, `compressionLevel`,
+  `enableImmutableInstalls`, `enableProgressBars`, `enableColors`, `nmMode`,
+  `defaultSemverRangePrefix`, `httpTimeout`, `networkConcurrency`,
+  `enableHardenedMode`, `enableScripts`, `enableInlineBuilds`): nesting,
+  quotes, escapes, anchors and tags all count. A `bunfig.toml` with an
+  `[install]` `registry`, `minimumReleaseAge` or `[install.scopes]`, or a
+  top-level `preload`. Any `.pnpmfile.cjs`. The same files in your home
+  folder (`~/.npmrc`, `~/.yarnrc`, `~/.yarnrc.yml`, `~/.bunfig.toml`) count
+  too, as do pnpm's `~/.config/pnpm/rc` and `~/Library/Preferences/pnpm/rc`, and `$XDG_CONFIG_HOME/.bunfig.toml` and `$XDG_CONFIG_HOME/pnpm/rc`
+  when that is set. A config file over 1 MB, a symlink, or one that cannot
+  be read counts as redirecting.
+
+The global npm config (`$PREFIX/etc/npmrc`) and poetry's and pdm's user
+config are not read. Neither are `overrides` and `resolutions` in
+`package.json`: they change only dependencies, which are not checked
+anyway.
+
+Guard picks the file and, for an unpinned spec, the release that would
+install on Buckthorn's own Python. If your project's Python or platform
+differs, pip can install another wheel or an older release than the one
+checked. **Transitive dependencies are not checked**: only the packages
+named, and for extras their direct dependencies. npm lifecycle scripts of
+dependencies are not read either, only the named package's own. `uv add`,
+`poetry add` and `npm install x` also resolve and install the rest of your
+project. That is what the CI lockfile check is for.
+
+**Detection is best effort.** The hook looks at the first word of the
+command. When the command has shell syntax, a wrapper (`env`, `sudo`,
+`exec`, `command`, `xargs`, `nohup`, `time`, `arch`, `ssh`, `bash` and the
+like) or inline code (`-c`, `-e`), it looks at every word. Names are matched without case (`PIP` runs pip on
+macOS), with any path, `.exe` or version (`pip3.12`) taken off. Globs,
+braces, `$'...'` and variables before `install` or `add` in the same
+command are not checked. The shell has more ways to run a program than this reads, so treat
+it as a speed bump.
+
+These pass with no output: commands where the first word is not an
+installer (`git commit -m 'bump uv'`, `cat uv.lock`, `echo pip is great`),
+`pip list`, `show`, `freeze`, `check`, `help`, `--version`, `config list`
+and `cache dir`, `uv --version`, `tree`, `python list`, `cache dir`,
+`lock --check`, `export`, `uv pip list`, `show` and `freeze`, and
+`npm test`, `run`, `ls` and `--version`.
+
+`uv sync`, a plain `uv run`, a bare `npm install` and `npm ci` install what
+the lockfile pins, which the CI lockfile check covers. But when a manifest
+changed after the lockfile, uv and npm resolve again first, so an agent
+could edit `pyproject.toml` and then run `uv sync`. These pass with no
+output only when the lockfile (`uv.lock`; `package-lock.json` or
+`npm-shrinkwrap.json`) sits next to the nearest manifest (`pyproject.toml`,
+`package.json`) from the working directory up, and is not older than it or
+than any manifest below it (workspace members), compared to the
+nanosecond. It skips dot-folders such as `.venv`, and `node_modules`,
+`venv`, `site-packages`, `__pycache__`, `build`, `dist`, `target` and
+`vendor`. A symlinked folder below the lockfile, a folder that cannot be
+read, or more than 500 manifests or 10,000 folders is not checked. `uv sync` and `uv run` with `--locked`, `--frozen` or
+`--no-sync`, and `npm ci`, skip the age rule (they install the lockfile as
+it is, or fail). All of them still go through the variable and config file
+rules above, except the `pyproject.toml` and `Pipfile` settings, which the
+age rule covers. Anything else is not checked. This compares file times, so
+it is best effort as well: an agent that edits a manifest and then touches
+the lockfile gets past it. `uv sync` and `uv run` with an index,
+`--upgrade`, `--upgrade-package`, `--prerelease`, `--resolution`,
+`--directory`, `--project`, `--config-file`, `--config-setting`/`-C`,
+`--env-file` or a similar option, and `uv run` with `--with`, `--from`,
+`--script`/`-s`, a uv option this hook does not know, inline code (`-c`,
+`-e`, `-E`, attached code, and combined flags such as `-Ic`, `-Bc` or
+`-ne`; `-Werror` is not code), a
+`.py` file, a URL, or an installer or wrapper word in any argument (split
+on spaces, quotes, commas and brackets too), are not checked. So is
+`uv run` of an interpreter, shell or runtime (`python`, `bash`, `node`,
+`perl` and the like), even `uv run python -m pytest`: such a program runs
+whatever code it is given. Run `uv run pytest` instead.
+
+**What happens.**
+
+| guard says | Claude Code sees |
+|---|---|
+| allow | nothing: your normal permission rules apply |
+| warn (`--mode warn`, or `--allow-not-verified`) | ask, with the findings |
+| block | deny, with the findings |
+| not checked | ask (`BUCKTHORN_HOOK_UNCHECKED=deny` to deny, `=allow` for no output) |
+| could not check | deny |
+
+The hook never answers "allow", so it never skips your own permission
+rules. Block is the default. For warn, set `BUCKTHORN_GUARD_MODE=warn` or
+install with `buckthorn hook install --mode warn`.
+
+**It fails closed.** A crash, bad input from Claude Code, an answer from
+guard it cannot read, or a check that runs past 100 seconds denies the
+install. `BUCKTHORN_HOOK_TIMEOUT` changes that limit, up to 110 seconds so
+the hook still answers inside the entry's own timeout. A value that is not
+a positive number of seconds is ignored. The entry's
+`"onFailure": "block"` (Claude Code 2.1.295 or later) blocks the call when
+the hook itself cannot start or passes its 120-second timeout. The catch:
+if `buckthorn` is uninstalled or not on Claude Code's `PATH`, every Bash
+call and every file edit is blocked until you remove the entry. Run `buckthorn hook uninstall`,
+or delete the `buckthorn hook claude` entry from `.claude/settings.json` by
+hand. Guard runs as `python -I -m buckthorn` (isolated, so a `buckthorn/`
+folder in your project or `PYTHONPATH` is never imported in its place). That
+also skips user site-packages: install Buckthorn in a venv or with pipx, not
+with `pip install --user`.
+
+`buckthorn hook install` refuses to write when the settings file, or any
+folder from the project root down to it, is a symlink. It warns when the
+settings set `disableAllHooks`.
+
+**Accepting a finding.** A deny names each finding (rule, file and line)
+and the command to accept it after you have reviewed it:
+
+```bash
+buckthorn guard example-pkg==1.0 --write-allowlist buckthorn-allow.json
+```
+
+Read the file and keep it in the project root. When
+`buckthorn-allow.json` is there (in `$CLAUDE_PROJECT_DIR`, else the
+session's working directory) the hook passes it to guard as `--allowlist`.
+A Bash command that mentions `buckthorn-allow`, `--write-allowlist`,
+`buckthorn hook uninstall` or `.claude/settings` is always asked about,
+even with `BUCKTHORN_HOOK_UNCHECKED=allow`, so Claude cannot quietly accept
+its own findings or remove the hook that way. So is a command that names a
+`.claude` folder at all (`rm -rf .claude`, `mv`, `ln`, `git checkout --
+.claude`, `git restore .claude`, `cd .claude`), or uses a glob or `$` next
+to `buckthorn-` or `.claude`, and every command run while the working
+directory (as given, or with links resolved) is inside a `.claude` folder.
+That includes worktrees Claude Code makes under `.claude/worktrees/`: in
+one, every Bash call is asked about. Put worktrees elsewhere if that gets in
+the way. So is a glob or brace pattern that could match `.claude` or
+`buckthorn-allow.json`: a dot part that could match `.claude` (`.cl*`,
+`.??*`, `.*`, `{.claude,x}`, `~/.c*`), or a last part that could match
+`buckthorn-allow.json` in any folder (`bu*`, `*allow*`, `*.json`,
+`config/*.json`, `[b]*`). Patterns the shell reads differently from this
+check are asked about unread: a character class (`[[:alpha:]]`), a brace
+range (`{a..c}`, so `{1..10}` too) and a last part made only of bracket
+groups or only `?`; `[^x]` is read as `[!x]`. `ls *.py`, `pytest tests/*`,
+`ls .github/workflows/*.yml` and `jq '.items[0]' f.txt` stay silent;
+`jq . config/*.json` is asked about, since `*.json` could name the
+allowlist. This is a text match, so it is best effort too: a bare `*`
+(`rm -rf *`), a glob in a variable, or a shell with `dotglob` set can still
+match these files unseen. A `buckthorn-allow.json` that is a symlink denies
+the install.
+
+Known gap: `git stash`, `git checkout .`, `git restore .`, `git clean` or
+`git reset --hard` can revert an uncommitted change to `.claude/settings*.json`
+or `buckthorn-allow.json` without naming either. Commit those files.
+
+**File edits.** The second entry denies an `Edit`, `Write`, `MultiEdit` or
+`NotebookEdit` of a `buckthorn-allow.json` anywhere, or of any
+`.claude/settings*.json` (`settings.json`, `settings.local.json`) anywhere.
+The path is read from the session's working directory, with `~`, `..` and
+symlinks resolved, in any case. `NotebookEdit` is read by its
+`notebook_path`, the others by `file_path`; a call that names both,
+differently, is denied. A call with no path it can read is denied too.
+Every other edit gets no output.
+
+Known gap: other tools (MCP file-system tools, for example) can still write
+these files, and Bash commands that write them are only caught by the text
+match above. Review changes to `buckthorn-allow.json` in code review like
+any other file.
+
+**Also:** POSIX and Bash only, no PowerShell. Nothing is sent anywhere but
+PyPI and registry.npmjs.org, and there is no verdict cache: every install
+fetches and scans again, so each one waits for the download and the scan.
 
 ## Known-malware snapshot (optional)
 
