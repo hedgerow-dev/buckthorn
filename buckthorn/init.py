@@ -18,8 +18,8 @@ from buckthorn import lock
 
 # The release the generated files pin. Every `uses:` is a full commit SHA: a tag
 # can be moved, and this is a security check.
-RELEASE = "v0.3.0"
-RELEASE_SHA = "9df0d14fcb6a361978648286aeb3f1c58581d472"
+RELEASE = "v0.4.0"
+RELEASE_SHA = "796dfd1aa05b9f3fbd7821aeb7fc1395b721eb77"
 CHECKOUT = "actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0"
 UPLOAD_SARIF = (
     "github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5"
@@ -142,6 +142,7 @@ jobs:
       - uses: hedgerow-dev/buckthorn@{RELEASE_SHA} # {RELEASE}
         with:
           lockfile: ${{{{ matrix.lockfile }}}}
+          cache: "true"
       - uses: {UPLOAD_SARIF}
         # Fork pull requests get no security-events token, and code scanning may
         # be off for a private repo: the upload never fails the build, the check

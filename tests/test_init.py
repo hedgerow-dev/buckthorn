@@ -25,6 +25,8 @@ def _snapshot(root: Path) -> dict[str, bytes]:
 
 
 def test_release_pins_are_full_shas():
+    assert init.RELEASE == "v0.4.0"
+    assert init.RELEASE_SHA == "796dfd1aa05b9f3fbd7821aeb7fc1395b721eb77"
     assert re.fullmatch(r"[0-9a-f]{40}", init.RELEASE_SHA)
     for pin in (init.CHECKOUT, init.UPLOAD_SARIF):
         assert re.fullmatch(r"[\w./-]+@[0-9a-f]{40} # v[\d.]+", pin), pin
@@ -100,7 +102,7 @@ def test_workflow_content(tmp_path):
     assert len(uses) == 3
     for ref, comment in uses:
         assert re.search(r"@[0-9a-f]{40}$", ref) and comment, ref
-    assert f"hedgerow-dev/buckthorn@{init.RELEASE_SHA} # v0.3.0" in text
+    assert f"hedgerow-dev/buckthorn@{init.RELEASE_SHA} # v0.4.0" in text
     assert "actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0" in text
     for trigger in ("pull_request:", "push:", "schedule:", "- cron:"):
         assert trigger in text
@@ -115,7 +117,7 @@ def test_workflow_content(tmp_path):
     assert "if: ${{ !cancelled()" in text
     assert "run:" not in text
     assert "allow-not-verified" not in text
-    assert "cache" not in text  # the cache input is not in the release pinned
+    assert '          cache: "true"\n' in text
 
 
 def test_push_branch_defaults_to_origin_head(tmp_path):
@@ -189,7 +191,7 @@ def test_precommit_entry_added(tmp_path):
         "  hooks:\n"
         "  - id: other\n"
         "- repo: https://github.com/hedgerow-dev/buckthorn\n"
-        f"  rev: {init.RELEASE_SHA}  # frozen: v0.3.0\n"
+        f"  rev: {init.RELEASE_SHA}  # frozen: v0.4.0\n"
         "  hooks:\n"
         "    - id: buckthorn-check\n"
         "\n"
@@ -213,7 +215,7 @@ def test_precommit_rev_updated_in_place(tmp_path):
     root = _repo(tmp_path, {"uv.lock": "", ".pre-commit-config.yaml": config})
     assert main(["init", str(root)]) == 0
     assert (root / ".pre-commit-config.yaml").read_text() == config.replace(
-        "rev: v0.2.0", f"rev: {init.RELEASE_SHA}  # frozen: v0.3.0"
+        "rev: v0.2.0", f"rev: {init.RELEASE_SHA}  # frozen: v0.4.0"
     )
 
 
