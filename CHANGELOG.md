@@ -147,6 +147,11 @@
     folder itself may still be a link. On Linux and macOS the hash folder is
     opened once and the file is checked and written through that handle, so
     swapping the folder for a link after the check does not redirect them.
+  - The bytes whose hash was checked are the bytes scanned, and the bytes an
+    MCP server's dependencies are read from: the cached file is not opened
+    again to be scanned, so swapping it after the check changes nothing.
+    `scan` on a local file reads it once, and hashes and scans that one
+    read; a local file over the download limit is `not_verified`.
   - A cached file over the download limit is fetched again, not read.
   - A cache entry that cannot be written (a folder or file in the way) is
     `not_verified`, not a crash.

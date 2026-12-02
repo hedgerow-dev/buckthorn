@@ -627,11 +627,11 @@ def test_extra_dependencies_that_cannot_be_read_block(make_wheel, monkeypatch, c
 def test_extra_metadata_from_a_file_is_read_from_the_file_guard_picks(monkeypatch, tmp_path):
     seen = []
 
-    def scan_release(name, version, **kwargs):
+    def scan_release(name, version, fetch, cache_dir, **kwargs):
         seen.append(kwargs)
         raise lock.FetchError("not served")
 
-    monkeypatch.setattr(lock, "scan_release", scan_release)
+    monkeypatch.setattr(lock, "_scan_release", scan_release)
     resolver = mcp_config._Resolver(lock.fetch_url, tmp_path, match_python=True, skip_yanked=True)
     with pytest.raises(mcp_config._SkipVersion):
         resolver._requires_from_artifact("example-pkg", "1.0")
