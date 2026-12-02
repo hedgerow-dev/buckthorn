@@ -4,6 +4,8 @@ A policy on top of the verdict. No new analysis: each input is read the way
 `scan` (a wheel, sdist or folder), `check` (a lockfile or MCP config) or `diff`
 (name==version from PyPI) reads it, the allowlist is applied the same way, and
 the verdict is mapped to a decision by decide(). Nothing is cached between runs.
+With an OSV snapshot (see osv.py), a name==version spec or lockfile pin it names
+as known malware is blocked without being downloaded.
 """
 
 from __future__ import annotations
@@ -16,11 +18,12 @@ from pathlib import Path
 
 from packaging.requirements import InvalidRequirement, Requirement
 
-from buckthorn import lock
+from buckthorn import lock, osv
 from buckthorn.cli import (
     InputError,
     _apply_allowlist,
     _check_lockfile,
+    _known_malware,
     _ordered,
     _package_of,
     _printable,
@@ -57,9 +60,12 @@ def resolve_mode(cli_mode: str | None) -> str:
     return mode
 
 
-def decide(verdict: str, mode: str, allow_not_verified: bool = False) -> str:
+def decide(
+    verdict: str, mode: str, allow_not_verified: bool = False, known_malware: bool = False
+) -> str:
     """The decision table, in full:
 
+    known malware (OSV)      -> block, in either mode: a fact, not a heuristic
     clean (info notes only)  -> allow
     flagged                  -> block in block mode, warn in warn mode
     not_verified             -> as flagged; warn (never allow) with allow_not_verified
@@ -67,6 +73,8 @@ def decide(verdict: str, mode: str, allow_not_verified: bool = False) -> str:
     """
     if mode not in MODES:
         raise ValueError(f"unknown mode {mode!r}")
+    if known_malware:
+        return "block"
     if verdict == "clean":
         return "allow"
     if verdict == "not_verified" and allow_not_verified:
@@ -83,24 +91,32 @@ def run(
     allowlist: list[dict[str, str]] | None = None,
     cache_dir: Path | None = None,
     verbose: bool = False,
+    osv_state: osv.State | None = None,
 ) -> dict:
     """Read every target, apply the allowlist, and return the guard report.
 
     InputError for input that names nothing (no targets, a missing file, an
     unknown lockfile) or an unknown mode. verbose prints each download to stderr.
+    osv_state is the known-malware snapshot for this run; None is disabled.
     """
     if not targets:
         raise InputError("nothing to guard: give a file, folder or name==version")
     if mode not in MODES:
         raise InputError(f"mode {mode!r}: must be one of {', '.join(MODES)}")
     started = time.monotonic()
+    osv_state = osv_state or osv.State("disabled")
+    known_malware = _known_malware(osv_state, allowlist or [])
     entries: list[tuple[str, str, str, str, Result]] = []  # (input, source, name, version, -)
     for target in targets:
-        entries.extend(_read(target, cache_dir, verbose))
+        if osv_state.not_consulted:  # fail closed: nothing is read or fetched
+            entries.append(_not_consulted(target, osv_state))
+        else:
+            entries.extend(_read(target, cache_dir, verbose, known_malware))
     _apply_allowlist([result for *_, result in entries], allowlist or [])
     packages = []
     for given, source, name, release, result in entries:
-        decision = decide(result.verdict, mode, allow_not_verified)
+        known = any(f.rule_id == osv.RULE for f in result.findings)
+        decision = decide(result.verdict, mode, allow_not_verified, known)
         packages.append(
             {
                 "name": name or None,
@@ -127,6 +143,7 @@ def run(
         "reason": next(p["reason"] for p in packages if p["decision"] == decision),
         "mode": mode,
         "allow_not_verified": allow_not_verified,
+        "osv": osv_state.to_json(),
         "packages": packages,
         "summary": {
             "checked": len(packages),
@@ -154,11 +171,11 @@ def is_local(target: str) -> bool:
 
 
 def _read(
-    target: str, cache_dir: Path | None, verbose: bool
+    target: str, cache_dir: Path | None, verbose: bool, known_malware: lock.KnownMalware
 ) -> list[tuple[str, str, str, str, Result]]:
     """source is "file" (a local artifact or folder), "lockfile" or "pypi" (name==version)."""
     if not is_local(target):
-        return [_release(target, cache_dir)]
+        return [_release(target, cache_dir, known_malware)]
     path = Path(target)
     if path.is_dir():
         source, results = "file", [scan_file(p) for p in artifacts([path])]
@@ -166,7 +183,13 @@ def _read(
         source, results = "file", [scan_file(path)]
     elif path.is_file():
         source = "lockfile"
-        results = _check_lockfile(path, cache_dir, all_files=False, show_progress=verbose)
+        results = _check_lockfile(
+            path,
+            cache_dir,
+            all_files=False,
+            show_progress=verbose,
+            known_malware=known_malware,
+        )
     else:
         raise InputError(f"{target}: no such file or folder")
     if not results:
@@ -174,9 +197,26 @@ def _read(
     return [(target, source, *_package_of(r), r) for r in results]
 
 
-def _release(spec: str, cache_dir: Path | None) -> tuple[str, str, str, str, Result]:
-    """name==version, fetched from PyPI and hash-checked. Anything that cannot be
-    fetched or read is not_verified, with the reason."""
+def _not_consulted(target: str, state: osv.State) -> tuple[str, str, str, str, Result]:
+    """A target left unread, not_verified, because the OSV snapshot in use could not be read."""
+    path = Path(target)
+    if not is_local(target):
+        source = "pypi"
+    elif path.is_dir() or path.name.lower().endswith(SCAN_SUFFIXES):
+        source = "file"
+    elif path.is_file():
+        source = "lockfile"
+    else:
+        raise InputError(f"{target}: no such file or folder")
+    return target, source, "", "", lock._gap(target, "", state.message or "")
+
+
+def _release(
+    spec: str, cache_dir: Path | None, known_malware: lock.KnownMalware
+) -> tuple[str, str, str, str, Result]:
+    """name==version, looked up in the OSV snapshot, then fetched from PyPI and
+    hash-checked. Known malware is not fetched. Anything that cannot be fetched
+    or read is not_verified, with the reason."""
     try:
         requirement = Requirement(spec)
     except InvalidRequirement:
@@ -186,15 +226,19 @@ def _release(spec: str, cache_dir: Path | None) -> tuple[str, str, str, str, Res
         message = "a direct URL, not a PyPI release; not fetched"
         return spec, "pypi", name, "", lock._gap(spec, "", message)
     specifiers = list(requirement.specifier)
-    pinned = len(specifiers) == 1 and specifiers[0].operator == "=="
+    pinned = len(specifiers) == 1 and specifiers[0].operator in ("==", "===")
     release = specifiers[0].version if pinned else ""
     if not pinned or "*" in release:
         message = "not pinned to one version (name==version), so it was not fetched or read"
         return spec, "pypi", name, "", lock._gap(spec, "", message)
+    known = known_malware("pypi", name, release)
+    if lock.stops_download(known):
+        return spec, "pypi", name, release, Result(f"{name}=={release}", "", known)
     try:
         result = lock.scan_release(name, release, cache_dir=cache_dir)
     except lock.FetchError as exc:
         result = lock._gap(spec, "", f"could not fetch from PyPI: {exc}")
+    (result,) = lock.with_known([result], known)
     return spec, "pypi", name, release, result
 
 

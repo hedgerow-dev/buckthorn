@@ -168,9 +168,11 @@ def test_json_schema_is_stable(make_wheel, capsys):
         "reason",
         "mode",
         "allow_not_verified",
+        "osv",
         "packages",
         "summary",
     }
+    assert report["osv"]["status"] == "disabled"
     (package,) = report["packages"]
     assert set(package) == {
         "name",

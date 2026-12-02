@@ -33,17 +33,25 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from packaging.tags import Tag, sys_tags
-from packaging.utils import InvalidWheelFilename, parse_wheel_filename
+from packaging.utils import InvalidWheelFilename, canonicalize_name, parse_wheel_filename
+from packaging.version import InvalidVersion, Version
 
 from buckthorn import nuget
 from buckthorn.findings import Finding, Result, Severity
-from buckthorn.scan import ARTIFACT_SUFFIXES, MAX_TOTAL_BYTES, scan_artifact
+from buckthorn.scan import (
+    ARTIFACT_SUFFIXES,
+    MAX_TOTAL_BYTES,
+    _sdist_stem,
+    scan_artifact,
+    split_artifact_name,
+)
 
 MAX_DOWNLOAD_BYTES = MAX_TOTAL_BYTES
 MAX_INDEX_BYTES = 16 * 1024 * 1024
 _ALLOWED_HOSTS = frozenset({"pypi.org", "files.pythonhosted.org"})
 _NPM_HOSTS = frozenset({"registry.npmjs.org"})
 NPM_LOCKFILES = ("package-lock.json", "npm-shrinkwrap.json")
+NPM_NAMED = ("", "http", "https")  # resolved URL schemes that keep npm's package names
 _NUGET_HOSTS = frozenset({"api.nuget.org"})
 NUGET_LOCKFILES = ("packages.lock.json", "packages.config")
 _NUGET_FLAT = "https://api.nuget.org/v3-flatcontainer"
@@ -55,6 +63,9 @@ _SAFE_FILENAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 
 Fetch = Callable[[str, int], bytes]
+# (ecosystem, name, version) -> findings for a known malicious package (the OSV snapshot),
+# each with metadata["allowlisted"] set if an allowlist entry covers it.
+KnownMalware = Callable[[str, str, str], list[Finding]]
 
 
 class FetchError(Exception):
@@ -75,6 +86,7 @@ class Pin:
     files: list[PinnedFile] = field(default_factory=list)
     problem: str | None = None  # why this pin cannot be checked; reported as not_verified
     skip: bool = False  # the project itself or a local workspace member, not a dependency
+    not_indexed: bool = False  # from git, a path or a URL: its name is not an index's
 
     @property
     def label(self) -> str:
@@ -133,6 +145,7 @@ def _parse_uv(data: dict) -> list[Pin]:
             pin.skip = True
         elif source.get("registry", "").rstrip("/") != _PYPI_REGISTRY:
             pin.problem = f"source {source} is not on PyPI, not checked"
+            pin.not_indexed = "registry" not in source  # a mirror keeps the names
         else:
             entries = ([package["sdist"]] if "sdist" in package else []) + package.get("wheels", [])
             for entry in entries:
@@ -149,6 +162,7 @@ def _parse_poetry(data: dict) -> list[Pin]:
         pin = Pin(str(package.get("name", "")), str(package.get("version", "")))
         source = package.get("source")
         if source:
+            pin.not_indexed = source.get("type") != "legacy"  # legacy: another index
             pin.problem = (
                 f"source {source.get('type')} {source.get('url')} is not PyPI, not checked"
             )
@@ -170,16 +184,21 @@ def check(
     cache_dir: Path | None = None,
     progress: Callable[[str], None] | None = None,
     all_files: bool = False,
+    known_malware: KnownMalware | None = None,
 ) -> list[Result]:
     """One Result per pinned artifact, plus one per pin that cannot be checked.
 
     By default only the file this machine would install is checked for each pin:
     lockfiles list every platform's wheels. all_files checks every pinned file.
     progress, if given, is called with each artifact's file name before it is fetched.
+    known_malware, if given, is asked about each PyPI or npm pin first: a pin it
+    names is reported with its findings and never fetched.
     """
     fetch = fetch or fetch_url
     if path.name in NPM_LOCKFILES:
-        return _check_npm(path, fetch, cache_dir, progress or (lambda _: None), all_files)
+        return _check_npm(
+            path, fetch, cache_dir, progress or (lambda _: None), all_files, known_malware
+        )
     if path.name in NUGET_LOCKFILES:
         return _check_nuget(path, fetch, cache_dir, progress or (lambda _: None))
     pins = parse(path)
@@ -189,16 +208,31 @@ def check(
         for pin in pins:
             if pin.skip:
                 continue
-            if pin.problem:
-                results.append(_gap(pin.label, "", pin.problem))
+            lookup = None if pin.not_indexed else known_malware
+            known = lookup("pypi", pin.name, pin.version) if lookup else []
+            if stops_download(known):
+                results.append(Result(pin.label, "", known))  # known malware: not fetched
                 continue
-            results.extend(_check_pin(pin, fetch, cache, progress or (lambda _: None), all_files))
+            if pin.problem:
+                found = [_gap(pin.label, "", pin.problem)]
+            else:
+                progress_or = progress or (lambda _: None)
+                found = _check_pin(pin, fetch, cache, progress_or, all_files, lookup)
+            results.extend(with_known(found, known, pin.label))
     return results
 
 
 def _check_pin(
-    pin: Pin, fetch: Fetch, cache: Path, progress: Callable[[str], None], all_files: bool
+    pin: Pin,
+    fetch: Fetch,
+    cache: Path,
+    progress: Callable[[str], None],
+    all_files: bool,
+    known_malware: KnownMalware | None = None,
 ) -> list[Result]:
+    """Each file is fetched only if its name is this pin's release: one named for
+    another (a lockfile that says one package and fetches another) is a gap, and that
+    other release is looked up in known_malware as well."""
     results = []
     usable: list[tuple[str, str, str]] = []  # (filename, sha256, url)
     index: dict[str, tuple[str, str]] | None = None  # sha256 -> (filename, url), fetched once
@@ -228,6 +262,18 @@ def _check_pin(
         if not allowed_url(url):
             results.append(_gap(filename, sha, f"{url} is not on PyPI's file host, not fetched"))
             continue
+        if not _file_is_release(filename, pin.name, pin.version):
+            other, other_version = split_artifact_name(filename)
+            hits = known_malware("pypi", other, other_version) if known_malware else []
+            if stops_download(hits):
+                results.append(Result(f"{other}=={other_version}", "", hits))
+                continue
+            message = (
+                f"file name says {other} {other_version} but the lockfile says {pin.label}, "
+                "so it was not fetched"
+            )
+            results.extend(with_known([_gap(filename, sha, message)], hits))
+            continue
         usable.append((filename, sha, url))
     chosen = usable if all_files else _installable_here(usable)
     if usable and not chosen:
@@ -239,6 +285,31 @@ def _check_pin(
         progress(filename)
         results.append(_fetch_and_scan(filename, sha, url, fetch, cache))
     return results
+
+
+def _file_is_release(filename: str, name: str, version: str) -> bool:
+    """Whether a wheel or sdist file name is name==version: names compared as PEP 503
+    folds them, versions as PEP 440 compares them. An sdist's name may hold dashes,
+    so each split of its stem is tried."""
+    if filename.lower().endswith(".whl"):
+        parts = filename[: -len(".whl")].split("-")
+        candidates = [(parts[0], parts[1])] if len(parts) in (5, 6) else []
+    else:
+        stem = _sdist_stem(filename)
+        candidates = [(stem[:i], stem[i + 1 :]) for i, c in enumerate(stem) if c == "-"]
+    return any(
+        canonicalize_name(n) == canonicalize_name(name) and _same_version(v, version)
+        for n, v in candidates
+    )
+
+
+def _same_version(a: str, b: str) -> bool:
+    if not (a and b):
+        return False
+    try:
+        return Version(a) == Version(b)
+    except InvalidVersion:
+        return a == b
 
 
 @functools.cache
@@ -282,6 +353,7 @@ def scan_release(
         and _SAFE_FILENAME.match(filename)
         and filename.lower().endswith(ARTIFACT_SUFFIXES)
         and allowed_url(url)
+        and _file_is_release(filename, name, version)  # only what was looked up is fetched
     ]
     chosen = _installable_here(usable)
     if not chosen:
@@ -367,6 +439,7 @@ def _check_npm(
     cache_dir: Path | None,
     progress: Callable[[str], None],
     all_files: bool,
+    known_malware: KnownMalware | None = None,
 ) -> list[Result]:
     """package-lock.json or npm-shrinkwrap.json, lockfileVersion 2 or 3.
 
@@ -383,7 +456,8 @@ def _check_npm(
         message = "no 'packages' map (lockfileVersion 1?): run npm install to update it"
         return [_gap(path.name, "", message)]
     results: list[Result] = []
-    seen: set[str] = set()
+    seen: set[str] = set()  # sha512s scanned
+    reported: set[str] = set()  # known-malware hits reported, by name-version.tgz
     fetched_at: dict[str, Path] = {}  # lock key -> its hash-checked tarball in the cache
     off_platform: set[str] = set()  # lock keys npm skips here, and so their nested ones
     here = _npm_platform()
@@ -398,10 +472,8 @@ def _check_npm(
             parents = [key[:i] for i in range(len(key)) if key.startswith("/node_modules/", i)]
             if any(p in off_platform for p in parents):
                 continue  # nested in a package npm does not install here
-            bundle_shape = not entry.get("resolved") and not entry.get("integrity")
-            if bundle_shape and _bundled_in(key, parents, fetched_at):
-                continue  # shipped inside a parent tarball that was read
-            name = str(entry.get("name") or key.rsplit("node_modules/", 1)[-1])
+            folder = key.rsplit("node_modules/", 1)[-1]
+            name = str(entry.get("name") or folder)
             version = str(entry.get("version", ""))
             url, sha512 = entry.get("resolved"), _sha512_of(entry.get("integrity"))
             if url is None and sha512:  # npm's omit-lockfile-registry-resolved
@@ -410,6 +482,26 @@ def _check_npm(
             # The allowlist matches by name and version, so both come from the
             # tarball fetched, and an entry that claims another is not trusted.
             fetched = _npm_tarball(url)
+            known: list[Finding] = []
+            # A registry or a mirror of it (any http(s) tarball) keeps npm's names; git
+            # and file: sources are someone else's package under that name.
+            if known_malware and urllib.parse.urlparse(str(url or "")).scheme in NPM_NAMED:
+                # Every name it goes by: the lockfile's, its folder's, and its tarball's.
+                named = {(name, version), (folder, version)} | ({fetched[:2]} if fetched else set())
+                hits = {(n, v): known_malware("npm", n, v) for n, v in sorted(named)}
+                if any(stops_download(found) for found in hits.values()):
+                    for (n, v), found in hits.items():  # each under its own name, not fetched
+                        if stops_download(found) and f"{n}-{v}.tgz" not in reported:
+                            results.append(Result(f"{n}-{v}.tgz", "", found))
+                            reported.add(f"{n}-{v}.tgz")
+                    continue
+                known = [f for found in hits.values() for f in found]
+            bundle_shape = not entry.get("resolved") and not entry.get("integrity")
+            if bundle_shape and _bundled_in(key, parents, fetched_at):
+                # Shipped inside a parent tarball that was read. Allowlisted known
+                # malware here was not scanned on its own, so it is a gap.
+                results.extend(with_known([], known, f"{name}-{version}.tgz"))
+                continue
             problem = (
                 f"source {url} is not on registry.npmjs.org, not checked"
                 if not allowed_url(url, _NPM_HOSTS)
@@ -422,7 +514,7 @@ def _check_npm(
                 else None
             )
             if problem or fetched is None:
-                results.append(_gap(f"{name}=={version}", "", problem or ""))
+                results.extend(with_known([_gap(f"{name}=={version}", "", problem or "")], known))
                 continue
             filename = fetched[2]
             label = f"{name}-{version}.tgz"
@@ -434,13 +526,13 @@ def _check_npm(
                 off_platform.add(key)
                 message = "npm does not install this package on this machine (os, cpu), not checked"
                 info = Finding("BKT-LOCK-003", message + " (--all-files)", Severity.INFO, label)
-                results.append(Result(label, "", [info]))
+                results.extend(with_known([Result(label, "", [info])], known))
                 continue
             # Same integrity, same bytes: scanned once. Only a scanned copy counts.
             if sha512 not in seen:
                 progress(label)
                 result = _fetch_and_scan(filename, sha512, str(url), fetch, cache, "sha512", label)
-                results.append(result)
+                results.extend(with_known([result], known))
                 seen.add(sha512)
             target = cache / sha512 / filename
             if target.is_file():
@@ -743,6 +835,30 @@ def nuget_content_hash(data: bytes) -> str:
 
 def _gap(path: str, sha: str, message: str) -> Result:
     return Result(path, sha, [Finding("BKT-LOCK-002", message, Severity.INFO, path)])
+
+
+def with_known(found: list[Result], known: list[Finding], label: str = "") -> list[Result]:
+    """found, carrying allowlisted known-malware findings (the allowlist moves them aside).
+
+    Allowlisted known malware is only ever allowed by what a scan read: a result
+    with nothing read (no sha256), or no result at all, gets a coverage gap too.
+    """
+    if not known:
+        return found
+    message = "known malware allowlisted, but no file of it was scanned"
+    if not found:
+        found = [_gap(label, "", message)]
+    for result in found:
+        if not result.sha256:
+            result.findings.append(Finding("BKT-LOCK-002", message, Severity.INFO, result.path))
+        result.findings.extend(known)
+    return found
+
+
+def stops_download(known: list[Finding]) -> bool:
+    """Whether known-malware findings mean the package is not fetched: any one that
+    an allowlist entry does not cover. A covered one rides along with the scan."""
+    return any(not f.metadata.get("allowlisted") for f in known)
 
 
 def allowed_url(url: str | None, hosts: frozenset[str] = _ALLOWED_HOSTS) -> bool:

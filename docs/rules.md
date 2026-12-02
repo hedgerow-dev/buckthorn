@@ -404,6 +404,45 @@ nuget.org serves now is scanned, with a `BKT-LOCK-004` note.
 | BKT-LOCK-003 | info | No file of a pin installs on this machine (a Windows-only wheel on macOS, or an npm package for another `os` or `cpu`), so none was checked. `--all-files` checks them all. |
 | BKT-LOCK-004 | info | A `packages.config` package: nothing pins its bytes, so what nuget.org serves now was scanned. |
 
+## Known malware (OSV snapshot)
+
+Optional. Only when `buckthorn osv refresh` has built a snapshot of OSV's
+malicious-package advisories (ids starting with `MAL-`), or `--osv` asks for
+it. `guard` looks up each `name==version` (or `===`) it is given, and `check`
+each pin in a requirements file, `uv.lock`, `poetry.lock`,
+`package-lock.json` or `npm-shrinkwrap.json`, before anything is downloaded.
+Every name a pin goes by is looked up: the lockfile's, an npm package's
+folder name, and the name and version in the file name or tarball URL that
+would be downloaded. If the file name and the lockfile disagree, the file is
+not downloaded (`BKT-LOCK-002`). A hit is reported under the name it was for.
+Bundled npm packages are looked up too. A pin from a mirror or another index is
+looked up too, since it keeps the registry's names. One from git, a path or
+a URL is not: its name is not the registry's. If an allowlist entry overrides
+a hit and no file of the package is then scanned (none installs on this
+machine, or the pin lists none), it is `not_verified`, never `clean`. PyPI names are compared as
+PEP 503 normalizes them, npm names as written, scope included. An allowlist
+entry is matched against the package and version the advisory hit, never
+the name of the result it is reported in.
+
+Once the snapshot is in use (asked for, or a snapshot file is there), one
+that is missing or cannot be read (damaged, a symlink, a hash mismatch, a
+schema that is not the one Buckthorn writes) fails closed: nothing is read
+or downloaded, and every target is `not_verified` with a `BKT-LOCK-002` that
+says why.
+
+A version matches an advisory when it is in its `versions` list, or inside an
+`ECOSYSTEM` or `SEMVER` range (`introduced`, `fixed`, `last_affected`). An
+advisory with neither names every version. Events at one version are taken
+in the order `fixed`, `introduced`, `last_affected`, whatever order the
+advisory lists them in. A range that cannot be evaluated (another range
+type, a version that does not parse, `versions` or `ranges` that are not
+lists) counts as a match, and the message says so. Withdrawn advisories and every non-`MAL-` advisory are
+left out: this is not a vulnerability lookup.
+
+| Rule | Severity | Meaning |
+|---|---|---|
+| BKT-OSV-001 | critical | The package and version are in an OSV malicious-package advisory, named in the message. It is not downloaded or scanned, and `guard` blocks it in warn mode too. Only an allowlist entry with this rule, the package and its `version` overrides it; the package is then fetched and scanned as usual. `--write-allowlist` never writes one. |
+
 ## MCP configs
 
 `buckthorn check` also reads an agent's MCP config, found by its content, not

@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+- Optional known-malware snapshot. `buckthorn osv refresh` downloads OSV's
+  PyPI and npm `all.zip`, keeps only the malicious-package advisories
+  (`MAL-*`), and builds an offline SQLite snapshot in the user cache folder
+  (`--from-file` for air-gapped machines). Nothing about you or your project
+  is sent, and `guard` and `check` never reach OSV. With a snapshot, a
+  `name==version` given to `guard` and each lockfile pin `check` reads are
+  looked up first: a hit is `BKT-OSV-001` (critical), is not downloaded, and
+  blocks in warn mode too. Only an allowlist entry pinned to the version
+  overrides it. `--osv`, `--no-osv` and `BUCKTHORN_OSV` turn it on or off.
+  `buckthorn osv status` says how old it is. JSON from `guard` and `check`
+  gains an `osv` object. Not a vulnerability scanner: CVEs are dropped.
+  Once in use, a missing or unreadable snapshot fails closed: every target
+  is `not_verified`, nothing is downloaded. Each name a pin goes by is
+  looked up, including the one in the file name or tarball URL, and a
+  lockfile whose file name disagrees with its pin is not downloaded.
+- `check` and `guard`: a `uv.lock` or `poetry.lock` file whose name is not
+  the pin's release (another package, or no version) is now `not_verified`
+  and not downloaded, with or without the snapshot.
 - New `guard` command: allow, warn or block, from what `scan` and `check`
   find. It reads a wheel, sdist, lockfile or `name==version` from PyPI.
   Block mode is the default. `not_verified` is never allowed. Exit codes:

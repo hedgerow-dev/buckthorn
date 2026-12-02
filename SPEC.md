@@ -160,7 +160,11 @@ treated as flagged unless the caller opts out.
   API (pypi.org), only to find which file a pinned hash belongs to when the
   lockfile gives no URL (requirements.txt, poetry.lock), and to find the
   newest release of an MCP server package a config does not pin. https only;
-  redirects to any other host are refused.
+  redirects to any other host are refused. Decided 2026-12-02: also OSV's
+  public bucket, only when the user runs `buckthorn osv refresh`, for the
+  malicious-package advisories (`MAL-*`) of PyPI and npm. A plain GET of a
+  fixed URL, nothing about the user sent, no redirects. This is a known-malware
+  list, not the known-vulnerability lookup ruled out above.
 
 ## Milestones
 

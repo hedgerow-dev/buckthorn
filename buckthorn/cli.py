@@ -1,5 +1,5 @@
 """Command line: buckthorn scan <artifacts>, check <lockfile or MCP config>, diff, env <venv>,
-hf <repo>.
+hf <repo>, guard, osv refresh|status.
 
 Exit codes: 0 clean, 1 flagged (or not_verified, unless --allow-not-verified),
 2 a usage or input error. guard: 0 allow, 1 block, 2 a usage or input error, 3 warn.
@@ -22,7 +22,7 @@ from datetime import UTC, datetime
 from importlib.metadata import version
 from pathlib import Path
 
-from buckthorn import hf, lock, mcp_config
+from buckthorn import hf, lock, mcp_config, osv
 from buckthorn.env import scan_env
 from buckthorn.findings import COVERAGE_RULE_IDS, Finding, Result, Severity, new_findings
 from buckthorn.scan import CALL_TIME, SCAN_SUFFIXES, scan_artifact, split_artifact_name
@@ -82,6 +82,7 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="check every pinned file, not only the one this machine would install",
     )
+    _add_osv_arguments(check)
     _add_report_arguments(check)
     diff = sub.add_parser("diff", help="report only what an upgrade adds")
     diff.add_argument("old", help="the version you have: a wheel or sdist, or name==version")
@@ -134,12 +135,46 @@ def main(argv: list[str] | None = None) -> int:
         help="JSON file of findings you have reviewed and accept, each with a reason",
     )
     guard.add_argument("--cache-dir", type=Path, metavar="DIR", help="keep downloads here")
+    _add_osv_arguments(guard)
     guard.add_argument("--json", action="store_true", help="print the decision as JSON")
     guard.add_argument("-f", "--format", choices=("text", "json"), default="text")
     guard.add_argument("-v", "--verbose", action="store_true", help="say what was checked")
+    snapshot = sub.add_parser(
+        "osv", help="an optional, offline snapshot of OSV's known malicious packages (MAL-*)"
+    )
+    snapshot_sub = snapshot.add_subparsers(dest="osv_command", required=True)
+    refresh = snapshot_sub.add_parser(
+        "refresh",
+        help="download OSV's malicious-package advisories and build the snapshot. "
+        "The only command that reaches OSV; nothing about you or your project is sent",
+    )
+    refresh.add_argument(
+        "--ecosystem",
+        action="append",
+        choices=sorted(osv.ECOSYSTEMS),
+        help="pypi or npm; repeat for both (default: both)",
+    )
+    refresh.add_argument(
+        "--from-file",
+        action="append",
+        default=[],
+        metavar="ECOSYSTEM=PATH",
+        help="build from a local all.zip instead of downloading it, for air-gapped machines",
+    )
+    status = snapshot_sub.add_parser("status", help="say where the snapshot is and how old it is")
+    for each in (refresh, status):
+        each.add_argument(
+            "--dir",
+            type=Path,
+            metavar="DIR",
+            help=f"where the snapshot is (default: ${osv.DIR_ENV}, else your user cache "
+            f"folder). guard and check read ${osv.DIR_ENV}, so set that to move it for good",
+        )
     args = parser.parse_args(argv)
     if args.command == "guard":
         return _guard(args)
+    if args.command == "osv":
+        return _osv(args)
     if args.command == "mcp":
         # The SDK is an optional extra, imported here and nowhere else: every other
         # command must work without it.
@@ -155,10 +190,18 @@ def main(argv: list[str] | None = None) -> int:
     try:
         allow = _load_allowlist(args.allowlist) if args.allowlist else []
         if args.command == "check":
+            args.osv_state = _osv_state(args.osv)
+            known_malware = _known_malware(args.osv_state, allow)
             results = [
                 result
                 for path in args.lockfile
-                for result in _check_lockfile(path, args.cache_dir, args.all_files)
+                for result in (
+                    [_not_consulted(path, args.osv_state)]
+                    if args.osv_state.not_consulted
+                    else _check_lockfile(
+                        path, args.cache_dir, args.all_files, known_malware=known_malware
+                    )
+                )
             ]
         elif args.command == "diff":
             results = [_diff(args.old, args.new, args.cache_dir)]
@@ -168,7 +211,7 @@ def main(argv: list[str] | None = None) -> int:
             results = [_hf(spec) for spec in args.repo]
         else:
             results = [scan_file(path) for path in artifacts(args.target)]
-    except InputError as exc:
+    except (InputError, osv.SnapshotError) as exc:
         print(f"buckthorn: {exc}", file=sys.stderr)
         return 2
     if args.receipt:
@@ -217,12 +260,16 @@ def _guard(args: argparse.Namespace) -> int:
             allowlist=_load_allowlist(args.allowlist) if args.allowlist else [],
             cache_dir=args.cache_dir,
             verbose=args.verbose,
+            osv_state=_osv_state(args.osv),
         )
-    except (InputError, OSError, ValueError) as exc:  # an unreadable file, a bad --cache-dir
+    # An unreadable file, a bad --cache-dir, an OSV snapshot that fails mid-query.
+    except (InputError, OSError, ValueError, osv.SnapshotError) as exc:
         print(f"buckthorn: {exc}", file=sys.stderr)
         if args.json or args.format == "json":
             print(json.dumps({"schema_version": guard.SCHEMA_VERSION, "error": str(exc)}))
         return 2
+    if report["osv"]["message"]:  # on stderr: stdout stays empty on allow
+        print(_printable(f"buckthorn: {report['osv']['message']}"), file=sys.stderr)
     if args.json or args.format == "json":
         print(json.dumps(report, indent=2))
     else:
@@ -231,9 +278,83 @@ def _guard(args: argparse.Namespace) -> int:
     return guard.EXIT_CODES[report["decision"]]
 
 
-def json_report(results: list[Result]) -> dict:
-    """The --format json report; the MCP tools return the same."""
-    return {
+def _osv_state(flag: bool | None) -> osv.State:
+    try:
+        return osv.consult(flag)
+    except ValueError as exc:  # a bad BUCKTHORN_OSV or BUCKTHORN_OSV_STALE_DAYS
+        raise InputError(str(exc)) from exc
+
+
+def _not_consulted(path: Path, state: osv.State) -> Result:
+    """A lockfile left unread because the OSV snapshot in use could not be read."""
+    if not path.is_file():
+        raise InputError(f"{path}: no such file")
+    return lock._gap(str(path), "", state.message or "")
+
+
+def _known_malware(state: osv.State, allow: list[dict[str, str]]) -> lock.KnownMalware:
+    """state.lookup, with each finding an allowlist entry covers marked "allowlisted", so
+    that package is fetched and scanned like any other (the allowlist then moves it aside)."""
+
+    def lookup(ecosystem: str, name: str, version: str) -> list[Finding]:
+        found = state.lookup(ecosystem, name, version)
+        for finding in found:
+            if any(_osv_allows(finding, e) for e in allow):
+                finding.metadata["allowlisted"] = True
+        return found
+
+    return lookup
+
+
+def _osv_allows(finding: Finding, entry: dict[str, str]) -> bool:
+    """Whether an allowlist entry covers a known-malware hit: the exact package and
+    version the hit was looked up for (its metadata), whatever result carries it."""
+    meta = finding.metadata
+    ecosystem, name, release = meta.get("ecosystem"), meta.get("name"), meta.get("version")
+    if not (ecosystem in osv.ECOSYSTEMS and isinstance(name, str) and isinstance(release, str)):
+        return False
+    return (
+        entry["rule"] == osv.RULE
+        and bool(name and release)
+        and osv.normalize(ecosystem, entry["package"]) == osv.normalize(ecosystem, name)
+        and entry.get("version") == release
+        and fnmatch.fnmatchcase(finding.file_path, entry.get("file", "*"))
+    )
+
+
+def _osv(args: argparse.Namespace) -> int:
+    directory = args.dir or osv.default_dir()
+    if args.osv_command == "status":
+        code, lines = osv.status_lines(directory)
+        for line in lines:
+            print(_printable(line))
+        return code
+    from_files: dict[str, Path] = {}
+    for value in args.from_file:
+        ecosystem, sep, path = value.partition("=")
+        if not sep or ecosystem.lower() not in osv.ECOSYSTEMS or not path:
+            message = f"--from-file {value}: give ECOSYSTEM=PATH, with ECOSYSTEM pypi or npm"
+            print(f"buckthorn: {message}", file=sys.stderr)
+            return 2
+        if not Path(path).is_file():
+            print(f"buckthorn: --from-file {value}: no such file", file=sys.stderr)
+            return 2
+        from_files[ecosystem.lower()] = Path(path)
+    ecosystems = args.ecosystem or ([] if from_files else sorted(osv.ECOSYSTEMS))
+    try:
+        meta = osv.refresh(directory, ecosystems, from_files)
+    except (osv.SnapshotError, OSError) as exc:
+        print(f"buckthorn: {exc}", file=sys.stderr)
+        return 2
+    print(f"OSV snapshot written to {_printable(str(directory / osv.DB_NAME))}")
+    for ecosystem, info in sorted(meta["ecosystems"].items()):
+        print(_printable(osv.describe(ecosystem, info)))
+    return 0
+
+
+def json_report(results: list[Result], osv_state: osv.State | None = None) -> dict:
+    """The --format json report; the MCP tools return the same. check adds osv_state."""
+    report = {
         "schema_version": 1,  # raised when a key changes meaning or goes away
         "tool": "buckthorn",
         "version": version("buckthorn"),
@@ -249,6 +370,9 @@ def json_report(results: list[Result]) -> dict:
             for r in results
         ],
     }
+    if osv_state is not None:
+        report["osv"] = osv_state.to_json()
+    return report
 
 
 RECEIPT_PREDICATE = "https://hedgerow.dev/buckthorn/scan-receipt/v1"
@@ -361,6 +485,8 @@ def _baseline(results: list[Result]) -> list[dict[str, str]]:
         for finding in result.findings:
             if finding.severity == Severity.INFO or finding.rule_id in COVERAGE_RULE_IDS:
                 continue
+            if finding.rule_id == osv.RULE:
+                continue  # known malware is never accepted in bulk; write that entry by hand
             if "@" in result.path and "@" in finding.file_path:
                 continue  # code fetched from another repo's main branch is never allowed
             entry = {"rule": finding.rule_id, "package": package}
@@ -378,6 +504,13 @@ def _apply_allowlist(results: list[Result], entries: list[dict[str, str]]) -> No
         package, release = _package_of(result)
         kept = []
         for finding in result.findings:
+            if finding.rule_id == osv.RULE:  # matched on the hit itself, not on this result
+                reason = next((e["reason"] for e in entries if _osv_allows(finding, e)), None)
+                if reason is None:
+                    kept.append(finding)
+                else:
+                    result.allowed.append((finding, reason))
+                continue
             file = _allow_file(finding, release)
             reason = next(
                 (
@@ -455,9 +588,14 @@ def _resolve(arg: str, cache_dir: Path | None) -> tuple[Result, str]:
 
 
 def _check_lockfile(
-    path: Path, cache_dir: Path | None, all_files: bool, show_progress: bool = True
+    path: Path,
+    cache_dir: Path | None,
+    all_files: bool,
+    show_progress: bool = True,
+    known_malware: lock.KnownMalware | None = None,
 ) -> list[Result]:
-    """show_progress=False keeps each download's name off stderr (guard is quiet on allow)."""
+    """show_progress=False keeps each download's name off stderr (guard is quiet on allow).
+    known_malware is asked about each lockfile pin before it is fetched (not MCP configs)."""
     if not path.is_file():
         raise InputError(f"{path}: no such file")
 
@@ -473,12 +611,38 @@ def _check_lockfile(
         if servers is not None:
             results = mcp_config.check(servers, cache_dir=cache_dir, progress=progress)
         else:
-            results = lock.check(path, cache_dir=cache_dir, all_files=all_files, progress=progress)
+            results = lock.check(
+                path,
+                cache_dir=cache_dir,
+                all_files=all_files,
+                progress=progress,
+                known_malware=known_malware,
+            )
     except (ValueError, UnicodeDecodeError) as exc:  # unknown name, or TOML that will not parse
         raise InputError(f"{path}: {exc}") from exc
     for result in results:
         result.source = str(path)
     return results
+
+
+def _add_osv_arguments(parser: argparse.ArgumentParser) -> None:
+    """--osv / --no-osv; neither leaves it to BUCKTHORN_OSV, else to whether a snapshot exists."""
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument(
+        "--osv",
+        dest="osv",
+        action="store_const",
+        const=True,
+        help=f"look each package up in the OSV known-malware snapshot (default: ${osv.ENABLE_ENV}, "
+        "else on when `buckthorn osv refresh` has made one). Never reaches the network",
+    )
+    group.add_argument(
+        "--no-osv",
+        dest="osv",
+        action="store_const",
+        const=False,
+        help="do not look packages up in the OSV snapshot",
+    )
 
 
 def _add_report_arguments(parser: argparse.ArgumentParser) -> None:
@@ -566,10 +730,14 @@ def _report(results: list[Result], args: argparse.Namespace, to_file: bool = Fal
             return 2
         print(f"{overall}: report written to {args.output}")
         return code
+    osv_state = getattr(args, "osv_state", None)  # check only
+    notice = osv_state.message if osv_state else None
     if args.format == "sarif":
         print(json.dumps(_sarif(results, args), indent=2))
+        if notice:
+            print(_printable(f"buckthorn: {notice}"), file=sys.stderr)
     elif args.format == "json":
-        print(json.dumps(json_report(results), indent=2))
+        print(json.dumps(json_report(results, osv_state), indent=2))
     else:
         hidden = 0
         for r in results:
@@ -608,6 +776,8 @@ def _report(results: list[Result], args: argparse.Namespace, to_file: bool = Fal
         allowed = sum(len(r.allowed) for r in results)
         if allowed:
             print(f"{allowed} finding{'s' if allowed > 1 else ''} allowed by the allowlist")
+        if notice:
+            print(_printable(notice))
     if overall == "flagged" or (overall == "not_verified" and not args.allow_not_verified):
         return 1
     return 0
