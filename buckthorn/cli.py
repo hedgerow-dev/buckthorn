@@ -2,7 +2,9 @@
 hf <repo>.
 
 Exit codes: 0 clean, 1 flagged (or not_verified, unless --allow-not-verified),
-2 a usage or input error.
+2 a usage or input error. guard: 0 allow, 1 block, 2 a usage or input error, 3 warn.
+hook install/uninstall: 0 done or nothing to do, 1 a different entry is there, 2 bad input.
+hook claude: always 0, with its decision on stdout.
 """
 
 from __future__ import annotations
@@ -67,9 +69,9 @@ def main(argv: list[str] | None = None) -> int:
         "lockfile",
         type=Path,
         nargs="+",
-        help="requirements.txt with hashes, uv.lock, poetry.lock, packages.lock.json, "
-        "packages.config, or an agent's MCP config (.mcp.json, mcp.json, "
-        "claude_desktop_config.json)",
+        help="requirements.txt with hashes, uv.lock, poetry.lock, package-lock.json, "
+        "npm-shrinkwrap.json, packages.lock.json, packages.config, or an agent's MCP config "
+        "(.mcp.json, mcp.json, claude_desktop_config.json)",
     )
     check.add_argument(
         "--cache-dir",
@@ -115,7 +117,90 @@ def main(argv: list[str] | None = None) -> int:
     setup.add_argument(
         "--branch", help="default branch for the push trigger (default: origin's HEAD, else main)"
     )
+    guard = sub.add_parser(
+        "guard",
+        help="allow, warn or block packages, from what scan and check find",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="exit codes:\n"
+        "  0  allow: nothing flagged\n"
+        "  1  block: flagged or not_verified, in block mode (the default)\n"
+        "  2  a usage or input error\n"
+        "  3  warn: flagged or not_verified in warn mode, or not_verified with "
+        "--allow-not-verified\n\n"
+        "Pass a folder as ./dir: a bare name is always a package spec. Put -- before\n"
+        'targets you did not write, so none can become an option: buckthorn guard -- "$spec"',
+    )
+    guard.add_argument(
+        "target",
+        nargs="+",
+        help="a wheel, sdist or ./folder (as scan), a lockfile or MCP config (as check), "
+        "or name==version from PyPI",
+    )
+    guard.add_argument(
+        "--mode",
+        choices=("block", "warn"),
+        help="what a flagged or not_verified package does (default: $BUCKTHORN_GUARD_MODE, "
+        "else block)",
+    )
+    guard.add_argument(
+        "--allow-not-verified",
+        action="store_true",
+        help="warn, not block, when something could not be fully read. Never allows it",
+    )
+    guard.add_argument(
+        "--allowlist",
+        type=Path,
+        metavar="FILE",
+        help="JSON file of findings you have reviewed and accept, each with a reason",
+    )
+    guard.add_argument(
+        "--write-allowlist",
+        type=Path,
+        metavar="FILE",
+        help="accept every finding of this run: write it to FILE (with any --allowlist "
+        "entries), pinned to its version. Review the file before you commit it",
+    )
+    guard.add_argument(
+        "--resolve-unpinned",
+        action="store_true",
+        help="check a spec without ==version at the newest release on PyPI it allows "
+        "(default: not_verified). A later release could differ",
+    )
+    guard.add_argument("--cache-dir", type=Path, metavar="DIR", help="keep downloads here")
+    guard.add_argument("--json", action="store_true", help="print the decision as JSON")
+    guard.add_argument("-f", "--format", choices=("text", "json"), default="text")
+    guard.add_argument("-v", "--verbose", action="store_true", help="say what was checked")
+    hook = sub.add_parser(
+        "hook", help="a Claude Code hook that checks pip and uv installs before they run"
+    )
+    hook_sub = hook.add_subparsers(dest="hook_command", required=True)
+    claude = hook_sub.add_parser(
+        "claude", help="read a PreToolUse event on stdin and answer it (Claude Code runs this)"
+    )
+    claude.add_argument("--mode", choices=("block", "warn"), help="passed to guard")
+    claude.add_argument("--allow-not-verified", action="store_true", help="passed to guard")
+    hook_install = hook_sub.add_parser(
+        "install", help="add the hook to this project's .claude/settings.json"
+    )
+    hook_install.add_argument("--mode", choices=("block", "warn"), help="put --mode in the hook")
+    hook_install.add_argument("--force", action="store_true", help="replace a different entry")
+    hook_uninstall = hook_sub.add_parser("uninstall", help="remove the hook, and nothing else")
+    for p in (hook_install, hook_uninstall):
+        p.add_argument(
+            "--settings",
+            type=Path,
+            metavar="PATH",
+            help="settings file (default: .claude/settings.json in $CLAUDE_PROJECT_DIR, "
+            "else the nearest folder up with a .git, else here)",
+        )
+        p.add_argument("--dry-run", action="store_true", help="show the change, write nothing")
     args = parser.parse_args(argv)
+    if args.command == "guard":
+        return _guard(args)
+    if args.command == "hook":
+        from buckthorn import hook as hook_module  # builds on guard, which builds on this
+
+        return hook_module.command(args)
     if args.command == "init":
         return init.run(args.path, force=args.force, dry_run=args.dry_run, branch=args.branch)
     if args.command == "mcp":
@@ -182,6 +267,33 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
     return _report(results, args)
+
+
+def _guard(args: argparse.Namespace) -> int:
+    from buckthorn import guard  # guard builds on this module's readers
+
+    try:
+        report = guard.run(
+            args.target,
+            mode=guard.resolve_mode(args.mode),
+            allow_not_verified=args.allow_not_verified,
+            allowlist=_load_allowlist(args.allowlist) if args.allowlist else [],
+            cache_dir=args.cache_dir,
+            verbose=args.verbose,
+            resolve_unpinned=args.resolve_unpinned,
+            write_allowlist=args.write_allowlist,
+        )
+    except (InputError, OSError, ValueError) as exc:  # an unreadable file, a bad --cache-dir
+        print(f"buckthorn: {exc}", file=sys.stderr)
+        if args.json or args.format == "json":
+            print(json.dumps({"schema_version": guard.SCHEMA_VERSION, "error": str(exc)}))
+        return 2
+    if args.json or args.format == "json":
+        print(json.dumps(report, indent=2))
+    else:
+        for line in guard.text_lines(report, args.verbose):
+            print(line)
+    return guard.EXIT_CODES[report["decision"]]
 
 
 def json_report(results: list[Result]) -> dict:
@@ -407,12 +519,16 @@ def _resolve(arg: str, cache_dir: Path | None) -> tuple[Result, str]:
         raise InputError(f"{arg}: {exc}") from exc
 
 
-def _check_lockfile(path: Path, cache_dir: Path | None, all_files: bool) -> list[Result]:
+def _check_lockfile(
+    path: Path, cache_dir: Path | None, all_files: bool, show_progress: bool = True
+) -> list[Result]:
+    """show_progress=False keeps each download's name off stderr (guard is quiet on allow)."""
     if not path.is_file():
         raise InputError(f"{path}: no such file")
 
     def progress(name: str) -> None:
-        print(_printable(name), file=sys.stderr)  # MCP config keys are not checked names
+        if show_progress:
+            print(_printable(name), file=sys.stderr)  # MCP config keys are not checked names
 
     try:
         # A lockfile by name is never read as an MCP config: an "mcpServers" key

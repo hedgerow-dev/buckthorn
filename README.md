@@ -171,6 +171,225 @@ repos:
       - id: buckthorn-check
 ```
 
+## Guard: allow, warn or block
+
+`buckthorn guard` turns the verdict into one decision, for scripts and
+hooks that have to say yes or no. It reads the same inputs as `scan` and
+`check`, plus `name==version` from PyPI, and adds no new checks.
+
+```bash
+buckthorn guard example_pkg-1.0-py3-none-any.whl
+buckthorn guard uv.lock
+buckthorn guard example-pkg==1.0 --json
+```
+
+| Verdict | `--mode block` (default) | `--mode warn` |
+|---|---|---|
+| `clean` | allow | allow |
+| `flagged` | block | warn |
+| `not_verified` | block (warn with `--allow-not-verified`) | warn |
+
+- **Exit codes:** 0 allow, 1 block, 2 a usage or input error, 3 warn.
+- **Files or specs:** a target is a file only if it has a `/`, starts with
+  `.`, ends like a wheel, sdist or requirements file, or is named like a
+  lockfile or MCP config. Pass a folder as `./dir`. Anything else is a
+  package spec, even when a file of that name is in the folder. A file that
+  is not there is an input error.
+- **Never allowed:** a spec without `==`, a direct URL (`name @ https://...`),
+  a fetch that fails, and a file with nothing in it to check are all
+  `not_verified`. None is ever allowed.
+- **Untrusted input:** put `--` before targets you did not write, so none can
+  become an option: `buckthorn guard -- "$spec"`.
+- **Mode:** `--mode`, or `BUCKTHORN_GUARD_MODE`, else `block`.
+- **Allowlist:** `--allowlist` works as it does for `scan` and `check`.
+- **Output:** one line per block or warn, nothing on allow (`-v` says how
+  many were checked and names each download on stderr). `--json` (or
+  `--format json`) has a `schema_version`, `tool`, `version`, the overall
+  `decision` and its `reason` (null on allow), and per package the `name`,
+  `version`, `source` (`file`, `lockfile` or `pypi`), `verdict`, `decision`,
+  `reason`, `findings`, and `allowed` (allowlisted findings, each with its
+  reason). On an input error it prints `{"schema_version": 1, "error": ...}`
+  and exits 2.
+- Every run reads again. Only downloads are kept, with `--cache-dir`, and
+  they are hash-checked on every read.
+- **Unpinned specs:** `--resolve-unpinned` checks `name` or `name>=1` at the
+  newest release on PyPI the spec allows (not yanked, no pre-release unless
+  only those match). The JSON says which in `version` and `resolved_from`.
+  A later release could differ. Without the flag they stay `not_verified`.
+  The choice uses Buckthorn's own Python, which can differ from your
+  project's.
+- **Accepting a finding:** `--write-allowlist FILE` works as it does for
+  `scan` and `check`.
+
+## In Claude Code (best-effort hook)
+
+A PreToolUse hook on the Bash tool. When Claude Code is about to run a plain
+`pip install` or `uv add`, the hook runs `guard` on the named packages first
+and denies the call if guard blocks.
+
+```bash
+buckthorn hook install            # writes .claude/settings.json in this project
+buckthorn hook install --dry-run  # shows the change, writes nothing
+buckthorn hook uninstall          # removes only this entry
+```
+
+The file is `.claude/settings.json` in `$CLAUDE_PROJECT_DIR` if set, else
+in the nearest folder up that has a `.git`, else in the current folder. The
+command prints the path it used. `--settings PATH` picks another file.
+
+It adds this entry, and keeps everything else in the file:
+
+```json
+{"matcher": "Bash", "hooks": [{"type": "command", "command": "buckthorn hook claude",
+  "timeout": 120, "onFailure": "block"}]}
+```
+
+This is a speed bump for one coding agent. It is not a sandbox and not
+install-time enforcement: anything Claude runs another way, and anything you
+run yourself, goes past it. The real check of the resolved tree is still
+`buckthorn check` on your lockfile in CI (the GitHub Action above).
+
+**What it checks.** One command, no shell operators, in one of these forms,
+with or without a path (`.venv/bin/pip`, `/usr/bin/python3`):
+
+| Command | Read as |
+|---|---|
+| `pip install`, `pip3 install`, `pip3.12 install` | install |
+| `python -m pip install`, `python3 -m pip install`, `python3.12 -m pip install` | install |
+| `uv pip install`, `uv add`, `uv tool install` | install |
+
+After that, only PyPI requirement specs (`name`, `name==1.0`, `"name>=1"`),
+each package named once, and these flags: `-U`/`--upgrade`,
+`-q`/`--quiet`, `-v`/`--verbose`, `--user`, `--no-cache-dir`, `--no-cache`,
+`--no-deps`, `--force-reinstall`, `--reinstall`, `--break-system-packages`,
+`--system`, `--dev`. Quote ranges: an unquoted `>` is shell syntax. A spec
+without `==` is checked at the newest release it allows today
+(`guard --resolve-unpinned`), and the message names that version.
+
+| Also in the command | Read as |
+|---|---|
+| extras, `"name[extra]==1.0"` | not checked (the extra pulls in packages that are not read) |
+| the same package twice, `'demo-lib<2' 'demo_lib!=1.9'` | not checked |
+| `pip3.11` or `python3.11` when Buckthorn runs on another Python | not checked |
+
+**What it does not check.** Anything else that looks like an install is
+"not checked": chained or piped commands (`&&`, `;`, `|`), `$(...)`,
+backticks, redirections, `sudo`, `env`, `VAR=value` before the command,
+`bash -c`, `eval`, `xargs`, `-r` requirements files, `-e`, local paths and
+`.whl` files, URLs and `git+` specs, `--index-url` and other indexes,
+`--pre`, any other flag, and other installers (npm, npx, yarn, pnpm, bun,
+pipx, uvx, conda, poetry, pdm, pipenv, `claude mcp add`).
+
+An install is also not checked when pip or uv could take it from somewhere
+else than the PyPI release guard reads:
+
+- Any `PIP_*` or `UV_*` variable in Claude Code's environment, except
+  `PIP_DISABLE_PIP_VERSION_CHECK`, `PIP_NO_COLOR`, `PIP_PROGRESS_BAR`,
+  `PIP_QUIET`, `PIP_NO_INPUT`, `PIP_CACHE_DIR`, `PIP_NO_CACHE_DIR`,
+  `PIP_REQUIRE_VIRTUALENV`, `PIP_ROOT_USER_ACTION`, `UV_CACHE_DIR`,
+  `UV_NO_CACHE`, `UV_COLOR`, `UV_NO_PROGRESS`, `UV_PYTHON_INSTALL_DIR`,
+  `UV_TOOL_DIR`, `UV_TOOL_BIN_DIR`, `UV_LINK_MODE` and `UV_CONCURRENT_*`.
+  The message names the variable, never its value.
+- A `pip.conf`, `uv.toml` or `.uv.toml` in the working directory or
+  `$CLAUDE_PROJECT_DIR`.
+- For uv, a `pyproject.toml` there whose `[tool.uv]` sets `index`,
+  `index-url`, `extra-index-url`, `find-links`, `sources`, `prerelease`,
+  `resolution`, `exclude-newer`, `constraint-dependencies`,
+  `override-dependencies`, `no-binary`, `no-build-isolation-package` or
+  `pip`, or that cannot be read.
+- A file or folder in the working directory with the same name as a spec
+  (pip installs the local path).
+
+Your user-level pip and uv config (`~/.config/pip`, `~/.config/uv`) and
+config in parent folders are not read.
+
+Guard picks the file and, for an unpinned spec, the release that would
+install on Buckthorn's own Python. If your project's Python or platform
+differs, pip can install another wheel or an older release than the one
+checked. Transitive dependencies are not checked, and `uv add` also syncs
+the rest of your project. Requirements files, `claude mcp add`, transitives and npm
+come in a later version.
+
+**Detection is best effort.** The hook looks at the first word of the
+command. When the command has shell syntax, a wrapper (`env`, `sudo`,
+`exec`, `command`, `xargs`, `nohup`, `time`, `arch`, `ssh`, `bash` and the
+like) or inline code (`-c`, `-e`), it looks at every word. Names are matched without case (`PIP` runs pip on
+macOS), with any path, `.exe` or version (`pip3.12`) taken off. Globs,
+braces, `$'...'` and variables before `install` or `add` in the same
+command are not checked. The shell has more ways to run a program than this reads, so treat
+it as a speed bump.
+
+These pass with no output: commands where the first word is not an
+installer (`git commit -m 'bump uv'`, `cat uv.lock`, `echo pip is great`),
+`pip list`, `show`, `freeze`, `check`, `help`, `--version`, `config list`
+and `cache dir`, `uv --version`, `tree`, `python list`, `cache dir`,
+`lock --check`, `export`, `uv pip list`, `show` and `freeze`, and
+`npm test`, `run`, `ls` and `--version`. `uv sync` and `uv run` also pass,
+unless they get an index, `--upgrade`, `--upgrade-package`,
+`--prerelease`, `--resolution` or a similar option, or `uv run` gets
+`--with`, `--from`, `--script`, a `.py` file, a URL or an installer: they install what
+`uv.lock` pins, which the CI lockfile check covers. Without `--locked`, uv
+updates `uv.lock` first when `pyproject.toml` changed.
+
+**What happens.**
+
+| guard says | Claude Code sees |
+|---|---|
+| allow | nothing: your normal permission rules apply |
+| warn (`--mode warn`, or `--allow-not-verified`) | ask, with the findings |
+| block | deny, with the findings |
+| not checked | ask (`BUCKTHORN_HOOK_UNCHECKED=deny` to deny, `=allow` for no output) |
+| could not check | deny |
+
+The hook never answers "allow", so it never skips your own permission
+rules. Block is the default. For warn, set `BUCKTHORN_GUARD_MODE=warn` or
+install with `buckthorn hook install --mode warn`.
+
+**It fails closed.** A crash, bad input from Claude Code, an answer from
+guard it cannot read, or a check that runs past 100 seconds denies the
+install. `BUCKTHORN_HOOK_TIMEOUT` changes that limit, up to 110 seconds so
+the hook still answers inside the entry's own timeout. A value that is not
+a positive number of seconds is ignored. The entry's
+`"onFailure": "block"` (Claude Code 2.1.295 or later) blocks the call when
+the hook itself cannot start or passes its 120-second timeout. The catch:
+if `buckthorn` is uninstalled or not on Claude Code's `PATH`, every Bash
+call is blocked until you remove the entry. Run `buckthorn hook uninstall`,
+or delete the `buckthorn hook claude` entry from `.claude/settings.json` by
+hand. Guard runs as `python -I -m buckthorn` (isolated, so a `buckthorn/`
+folder in your project or `PYTHONPATH` is never imported in its place). That
+also skips user site-packages: install Buckthorn in a venv or with pipx, not
+with `pip install --user`.
+
+`buckthorn hook install` refuses to write when the settings file, or any
+folder from the project root down to it, is a symlink. It warns when the
+settings set `disableAllHooks`.
+
+**Accepting a finding.** A deny names each finding (rule, file and line)
+and the command to accept it after you have reviewed it:
+
+```bash
+buckthorn guard example-pkg==1.0 --write-allowlist buckthorn-allow.json
+```
+
+Read the file and keep it in the project root. When
+`buckthorn-allow.json` is there (in `$CLAUDE_PROJECT_DIR`, else the
+session's working directory) the hook passes it to guard as `--allowlist`.
+A Bash command that mentions `buckthorn-allow`, `--write-allowlist`,
+`buckthorn hook uninstall` or `.claude/settings` is always asked about,
+even with `BUCKTHORN_HOOK_UNCHECKED=allow`, so Claude cannot quietly accept
+its own findings or remove the hook that way. So is a command that names
+`.claude` and `settings`, or uses a glob or `$` next to `buckthorn-` or
+`.claude`. This is a text match, so it is best effort too. A
+`buckthorn-allow.json` that is a symlink denies the install.
+
+Known gap: Claude's file-editing tools are not Bash, so they can still
+write `buckthorn-allow.json`. Review changes to it in code review like any
+other file.
+
+**Also:** POSIX and Bash only, no PowerShell. Nothing is sent
+anywhere but PyPI, and there is no verdict cache: every install fetches and
+scans again, so each one waits for the download and the scan.
+
 ## How well it works
 
 We tested it on packages it had never seen, with the plan committed before

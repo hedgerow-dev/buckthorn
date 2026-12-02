@@ -32,8 +32,10 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from packaging.specifiers import InvalidSpecifier, SpecifierSet
 from packaging.tags import Tag, sys_tags
 from packaging.utils import InvalidWheelFilename, parse_wheel_filename
+from packaging.version import Version
 
 from buckthorn import nuget
 from buckthorn.findings import Finding, Result, Severity
@@ -268,20 +270,30 @@ def _installable_here(files: list[tuple[str, str, str]]) -> list[tuple[str, str,
 
 
 def scan_release(
-    name: str, version: str, fetch: Fetch | None = None, cache_dir: Path | None = None
+    name: str,
+    version: str,
+    fetch: Fetch | None = None,
+    cache_dir: Path | None = None,
+    skip_yanked: bool = False,
+    match_python: bool = False,
 ) -> Result:
     """Fetch and scan the file of name==version this machine would install.
 
+    match_python passes over a file whose requires_python excludes this Python, as
+    pip does. skip_yanked passes over yanked files too, as pip does for a version it
+    chose itself (an exact pin installs even a yanked file).
     FetchError when the release cannot be read from PyPI or has no such file.
     """
     fetch = fetch or fetch_url
     usable = [
         (filename, sha, url)
-        for sha, (filename, url) in _release_files(Pin(name, version), fetch).items()
+        for sha, filename, url, requires, yanked in _release_entries(Pin(name, version), fetch)
         if _SHA256.match(sha)
         and _SAFE_FILENAME.match(filename)
         and filename.lower().endswith(ARTIFACT_SUFFIXES)
         and allowed_url(url)
+        and (not match_python or _python_allows(requires))
+        and not (skip_yanked and yanked)
     ]
     chosen = _installable_here(usable)
     if not chosen:
@@ -292,17 +304,39 @@ def scan_release(
 
 
 def _release_files(pin: Pin, fetch: Fetch) -> dict[str, tuple[str, str]]:
+    return {sha: (filename, url) for sha, filename, url, *_ in _release_entries(pin, fetch)}
+
+
+def _release_entries(pin: Pin, fetch: Fetch) -> list[tuple[str, str, str, object, bool]]:
+    """(sha256, filename, url, requires_python, yanked) for each file of the release."""
     name = urllib.parse.quote(pin.name, safe="")
     version = urllib.parse.quote(pin.version, safe="")
     raw = fetch(f"https://pypi.org/pypi/{name}/{version}/json", MAX_INDEX_BYTES)
     try:
-        entries = json.loads(raw)["urls"]
-        return {
-            str(e["digests"]["sha256"]).lower(): (str(e["filename"]), str(e["url"]))
-            for e in entries
-        }
-    except (ValueError, KeyError, TypeError) as exc:
+        return [
+            (
+                str(e["digests"]["sha256"]).lower(),
+                str(e["filename"]),
+                str(e["url"]),
+                e.get("requires_python"),
+                bool(e.get("yanked")),
+            )
+            for e in json.loads(raw)["urls"]
+        ]
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
         raise FetchError(f"unexpected index response: {exc}") from exc
+
+
+def _python_allows(requires: object) -> bool:
+    """False when requires_python is a specifier this Python is outside of."""
+    if not isinstance(requires, str) or not requires.strip():
+        return True
+    try:
+        spec = SpecifierSet(requires)
+    except InvalidSpecifier:
+        return True
+    version = Version(f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}")
+    return spec.contains(version, prereleases=True)
 
 
 def _fetch_and_scan(
