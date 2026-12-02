@@ -1455,7 +1455,7 @@ def test_requirements_outside_the_project_or_linked_are_not_checked(monkeypatch,
     (project / "via").symlink_to(project / "real")
     cases = {
         "../outside/requirements.txt": "has a .. in its path",
-        str(outside / "requirements.txt"): "outside the project",
+        (outside / "requirements.txt").as_posix(): "outside the project",
         "linked.txt": "symlink",
         "alias.txt": "symlink",
         "via/requirements.txt": "goes through a symlink",
