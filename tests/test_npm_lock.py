@@ -274,3 +274,56 @@ def test_cli_check_fails_on_a_flagged_package_and_allowlist_keeps_the_scope(
     (tmp_path / "other").mkdir()
     other = _lockfile(tmp_path / "other", {"node_modules/tinycolor": unscoped})
     assert main(["check", str(other), "--allowlist", str(allow)]) == 1
+
+
+def test_linked_hash_folder_is_not_read_for_bundled_packages(tmp_path, npm, symlink):
+    bundled = {"node_modules/b/package.json": '{"name": "b", "version": "1.0.0"}'}
+    entry = npm.add("a", "1.0.0", {"bundleDependencies": ["b"]}, bundled)
+    packages = {
+        "node_modules/a": entry,
+        "node_modules/a/node_modules/b": {"version": "1.0.0", "inBundle": True},
+    }
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "a-1.0.0.tgz").write_bytes(npm.files[entry["resolved"]])
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    symlink(cache / lock._sha512_of(entry["integrity"]), elsewhere)
+    results = lock.check(_lockfile(tmp_path, packages), fetch=npm, cache_dir=cache)
+    by_path = {r.path: r for r in results}
+    assert by_path["a-1.0.0.tgz"].findings[0].message == "cache entry is a link, not used"
+    assert "b==1.0.0" in by_path  # a's tarball was not read, so b is not taken as bundled
+    assert npm.calls == []
+
+
+def _bundling(npm):
+    bundled = {"node_modules/b/package.json": '{"name": "b", "version": "1.0.0"}'}
+    entry = npm.add("a", "1.0.0", {"bundleDependencies": ["b"]}, bundled)
+    packages = {
+        "node_modules/a": entry,
+        "node_modules/a/node_modules/b": {"version": "1.0.0", "inBundle": True},
+    }
+    return entry, packages, bundled
+
+
+def test_a_tampered_cached_parent_that_could_not_be_fetched_bundles_nothing(tmp_path, npm):
+    entry, packages, bundled = _bundling(npm)
+    cached = tmp_path / "cache" / lock._sha512_of(entry["integrity"]) / "a-1.0.0.tgz"
+    cached.parent.mkdir(parents=True)
+    cached.write_bytes(_tgz({"name": "a", "version": "1.0.0"}, bundled))  # not the pinned bytes
+    del npm.files[entry["resolved"]]  # and the registry cannot be reached
+    results = lock.check(_lockfile(tmp_path, packages), fetch=npm, cache_dir=tmp_path / "cache")
+    by_path = {r.path: r for r in results}
+    assert verdict(by_path["a-1.0.0.tgz"].findings) == "not_verified"
+    assert "b==1.0.0" in by_path  # the tampered tarball was not listed
+
+
+def test_a_parent_over_the_member_cap_bundles_nothing(tmp_path, npm, monkeypatch):
+    _entry, packages, _bundled = _bundling(npm)
+    path = _lockfile(tmp_path, packages)
+    cache = tmp_path / "cache"
+    assert [r.path for r in lock.check(path, fetch=npm, cache_dir=cache)] == ["a-1.0.0.tgz"]
+    monkeypatch.setattr(lock, "MAX_MEMBERS", 1)  # a's tarball has two
+    # Listed again, not taken from the first run: a listing lasts one run.
+    results = lock.check(path, fetch=npm, cache_dir=cache)
+    assert sorted(r.path for r in results) == ["a-1.0.0.tgz", "b==1.0.0"]

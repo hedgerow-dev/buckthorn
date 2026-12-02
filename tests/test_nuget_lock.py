@@ -363,3 +363,32 @@ def test_check_command_reads_nuget_lockfiles_not_as_mcp_configs(tmp_path, monkey
     monkeypatch.setattr(lock, "fetch_url", FakeNuGet())
     assert main(["check", str(path), "--format", "json"]) != 0
     assert "BKT-LOCK-002" in capsys.readouterr().out
+
+
+def test_packages_config_does_not_store_through_a_linked_hash_folder(tmp_path, nuget, symlink):
+    nuget.add("Pkg", "1.0.0")
+    body = nuget.files[f"{FLAT}/pkg/1.0.0/pkg.1.0.0.nupkg"]
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    symlink(cache / hashlib.sha256(body).hexdigest(), elsewhere)
+    path = _config(tmp_path, [("Pkg", "1.0.0")])
+    (result,) = lock.check(path, fetch=nuget, cache_dir=cache)
+    assert result.findings[0].message == "cache entry is a link, not used"
+    assert verdict(result.findings) == "not_verified"
+    assert list(elsewhere.iterdir()) == []
+
+
+def test_lockfile_entry_is_not_read_through_a_linked_hash_folder(tmp_path, nuget, symlink):
+    pin = nuget.add("Pkg", "1.0.0")
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    symlink(cache / lock._sha512_hex(pin), elsewhere)
+    path = _lockfile(tmp_path, {"net8.0": {"Pkg": _entry(pin)}})
+    (result,) = lock.check(path, fetch=nuget, cache_dir=cache)
+    assert result.findings[0].message == "cache entry is a link, not used"
+    assert nuget.calls == []
+    assert list(elsewhere.iterdir()) == []

@@ -782,7 +782,7 @@ class _Resolver:
         if any(f.rule_id in _UNREADABLE for f in result.findings) or not result.sha256:
             return None, "its files could not be read"
         path = self.cache / result.sha256 / result.path
-        if not path.is_file():
+        if lock._linked(path) or not path.is_file():
             return None, "its files could not be read"
         return _read_static_requires(path)
 
