@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+## 0.4.0 - 2026-12-02
+
+**Behaviour changes that can fail an existing CI run:**
+
+- More cases are now `not_verified`: a requirements line with a `--hash`
+  other than sha256 (even next to a sha256); a `uv.lock` or `poetry.lock`
+  file whose name disagrees with its pin; an sdist whose `PKG-INFO` is not
+  the pin's release; a bundled npm package whose `package.json` is not its
+  lockfile entry.
+- Cache files are written atomically (temp file, then rename) with
+  owner-only permissions (0600). A cached file or hash folder that is a
+  symlink or a Windows junction is `not_verified`.
+- A lockfile, MCP config or `--allowlist` over 64 MiB, or a FIFO, device
+  or folder, is an input error (exit 2).
+- With a snapshot in use, an OSV known-malware hit (`BKT-OSV-001`) blocks in
+  `guard` warn mode too, unless an allowlist entry names that exact package
+  and version.
+
+**All changes:**
+
 - Optional known-malware snapshot. `buckthorn osv refresh` downloads OSV's
   PyPI and npm `all.zip`, keeps only the malicious-package advisories
   (`MAL-*`), and builds an offline SQLite snapshot in the user cache folder
@@ -146,7 +166,9 @@
   requests, pushes to the default branch, and weekly, every action pinned to
   a commit SHA), and adds the pre-commit hook to an existing
   `.pre-commit-config.yaml`. It never replaces a hand-edited workflow without
-  `--force`; `--dry-run` writes nothing.
+  `--force`; `--dry-run` writes nothing. In 0.4.0 it still pins the Action
+  and the pre-commit hook to the v0.3.0 commit SHA; moving those pins (and
+  turning on `cache: "true"`) waits until after the 0.4.0 tag.
 - The Action takes `cache: "true"` to keep downloads between runs. Cached
   files are still hash-checked and scanned on every run.
 - `scan` reads VS Code extensions (`.vsix`, from the Marketplace or Open VSX,
