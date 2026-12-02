@@ -585,6 +585,81 @@ any other file.
 PyPI and registry.npmjs.org, and there is no verdict cache: every install
 fetches and scans again, so each one waits for the download and the scan.
 
+## Known-malware snapshot (optional)
+
+Buckthorn reads what a package does. It cannot know that a release was
+already reported as malware. OSV publishes the OpenSSF malicious-packages
+reports (advisory ids starting with `MAL-`), so Buckthorn can keep an
+offline copy and check it first. It is a complement to the scan, not a
+replacement: a package that is not in the snapshot is not known to be
+clean, and it is scanned exactly as before.
+
+```bash
+buckthorn osv refresh          # download and build the snapshot
+buckthorn osv status           # where it is, how old, how many advisories
+buckthorn guard example-pkg==1.0
+```
+
+- **What is downloaded:** OSV's `all.zip` for PyPI and npm, from
+  `https://osv-vulnerabilities.storage.googleapis.com`. npm's is the big
+  one, about 223 MB in late 2026. Only the `MAL-*` entries are kept, in one
+  SQLite file in your user cache folder. Set `BUCKTHORN_OSV_DIR` to move
+  it: `guard` and `check` read it from there.
+- **Nothing is sent.** `refresh` is a plain GET of a fixed URL. No package
+  names, lockfile or project name. It is the only command that reaches OSV:
+  `guard` and `check` read the snapshot from disk.
+- **Opt-in:** running `refresh` turns it on. `--osv` or `BUCKTHORN_OSV=1`
+  asks for it, `--no-osv` or `BUCKTHORN_OSV=0` turns it off.
+- **Fails closed.** Once it is in use (asked for, or a snapshot file is
+  there), a snapshot that is missing, damaged, a symlink, does not match its
+  hash, or has no data for an ecosystem the run needs (npm for a
+  `package-lock.json`) stops the whole run before anything is downloaded:
+  exit 2, `OSV snapshot not consulted: <why>`. Neither `--allow-not-verified`
+  nor warn mode changes that, and local wheels, NuGet files and MCP configs
+  in the same run are not read either. JSON output (`guard --json`,
+  `check --format json`) is `{"error": ..., "osv": {...}}`. Run
+  `buckthorn osv refresh`, or pass `--no-osv`.
+- **A hit blocks,** in warn mode too: it is a reported fact, not a
+  heuristic. The package is not downloaded. Rule `BKT-OSV-001`. Only an
+  allowlist entry with that rule, the package and its `version` overrides
+  it, matched against the exact package and version the advisory hit, and
+  then the package is fetched and scanned like any other.
+  `--write-allowlist` never writes one.
+- **Where:** `guard name==version`, and every pin `check` reads in
+  `requirements.txt`, `uv.lock`, `poetry.lock`, `package-lock.json` and
+  `npm-shrinkwrap.json`, bundled npm packages included. Each name a pin
+  goes by is looked up: the lockfile's, and the one in the file name or
+  tarball URL it would download. An sdist name like `demo-lib-2-1.tar.gz`
+  can be read more than one way, so each reading with a valid version is
+  looked up, and its `PKG-INFO` must name the pin's release. A bundled npm
+  package is looked up by the `package.json` in its parent's tarball. When
+  any of those disagree with the lockfile, the file is not trusted
+  (`not_verified`). Not NuGet or MCP configs yet.
+- **Stale:** older than 7 days (`BUCKTHORN_OSV_STALE_DAYS`) still counts,
+  with a notice to refresh (on stderr for `guard`, so it stays silent on
+  allow; not printed with `--json`, where it is in `osv.message`). JSON
+  output has an `osv` object with `status`
+  (`ok`, `stale`, `missing`, `unreadable` or `disabled`), `created`,
+  `age_days` and `message`.
+- **Air-gapped:** `buckthorn osv refresh --from-file pypi=all.zip` builds it
+  from a file you copied in. A refresh of one ecosystem keeps the other's
+  data, and the snapshot's age is that of its oldest part. A refresh that
+  reads no advisory at all fails and keeps the old snapshot. Two at once
+  are refused (a `.osv-refresh.lock` file stays in the folder).
+- **Not a vulnerability scanner.** CVEs and other advisories are dropped.
+  Use pip-audit or osv-scanner for those.
+
+In CI, refresh before the check. The snapshot goes to the runner's cache
+folder, where the Action's `check` finds it. Use the same Buckthorn release
+for both:
+
+```yaml
+- run: pipx run buckthorn osv refresh
+- uses: hedgerow-dev/buckthorn@v0.3.0
+  with:
+    lockfile: uv.lock
+```
+
 ## How well it works
 
 We tested it on packages it had never seen, with the plan committed before

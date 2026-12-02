@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+- Optional known-malware snapshot. `buckthorn osv refresh` downloads OSV's
+  PyPI and npm `all.zip`, keeps only the malicious-package advisories
+  (`MAL-*`), and builds an offline SQLite snapshot in the user cache folder
+  (`--from-file` for air-gapped machines). Nothing about you or your project
+  is sent, and `guard` and `check` never reach OSV. With a snapshot, a
+  `name==version` given to `guard` and each lockfile pin `check` reads are
+  looked up first: a hit is `BKT-OSV-001` (critical), is not downloaded, and
+  blocks in warn mode too. Only an allowlist entry pinned to the version
+  overrides it. `--osv`, `--no-osv` and `BUCKTHORN_OSV` turn it on or off.
+  `buckthorn osv status` says how old it is. JSON from `guard` and `check`
+  gains an `osv` object. Not a vulnerability scanner: CVEs are dropped.
+  Once in use, a snapshot that is missing, unreadable, or without an
+  ecosystem the run needs stops the run with exit 2 before anything is
+  downloaded; `--allow-not-verified` and warn mode do not soften it. Each
+  name a pin goes by is looked up, including the one in the file name or
+  tarball URL (every valid reading of an sdist name), and a lockfile whose
+  file name disagrees with its pin is not downloaded. A bundled npm package
+  is looked up by the `package.json` it ships with.
+  `guard` looks up an `npm:` target, and the version `--resolve-unpinned`
+  picks, at that version before the tarball is fetched.
+- `check` and `guard`: an sdist whose `PKG-INFO` is not the pin's release,
+  and a bundled npm package whose `package.json` is not its lockfile entry,
+  are now `not_verified`.
+- `check` and `guard`: a `uv.lock` or `poetry.lock` file whose name is not
+  the pin's release (another package, or no version) is now `not_verified`
+  and not downloaded, with or without the snapshot.
 - New `guard` command: allow, warn or block, from what `scan` and `check`
   find. It reads a wheel, sdist, lockfile or `name==version` from PyPI.
   Block mode is the default. `not_verified` is never allowed. Exit codes:

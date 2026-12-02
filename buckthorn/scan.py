@@ -705,6 +705,20 @@ def _sdist_stem(filename: str) -> str:
 _BUILD_FILES = frozenset({"setup.py", "setup.cfg", "pyproject.toml"})
 
 
+def sdist_metadata(path: Path) -> tuple[str, str] | None:
+    """(Name, Version) from an sdist's PKG-INFO, found as scan_sdist finds it; None if
+    there is none."""
+    members, _ = read_archive(path)
+    files = {posixpath.normpath(n.replace("\\", "/").lstrip("/")): data for n, data in members}
+    tops = {name.split("/")[0] for name in files}
+    top = tops.pop() if len(tops) == 1 and all("/" in name for name in files) else ""
+    data = files.get(f"{top}/PKG-INFO" if top else "PKG-INFO")
+    if data is None:
+        return None
+    headers = HeaderParser().parsestr(data.decode("utf-8", errors="replace"))
+    return headers.get("Name", ""), headers.get("Version", "")
+
+
 def scan_sdist(
     path: Path, read: tuple[list[tuple[str, bytes]], list[Finding]] | None = None
 ) -> list[Finding]:

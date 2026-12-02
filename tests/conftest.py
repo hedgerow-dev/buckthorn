@@ -83,6 +83,14 @@ def symlink():
     return _link
 
 
+@pytest.fixture(autouse=True)
+def no_osv_snapshot(tmp_path_factory, monkeypatch):
+    """Each test sees an empty OSV snapshot folder, never one in this user's cache."""
+    monkeypatch.setenv("BUCKTHORN_OSV_DIR", str(tmp_path_factory.mktemp("osv")))
+    monkeypatch.delenv("BUCKTHORN_OSV", raising=False)
+    monkeypatch.delenv("BUCKTHORN_OSV_STALE_DAYS", raising=False)
+
+
 def pytest_collection_modifyitems(items):
     """A test id is set as PYTEST_CURRENT_TEST, and Windows caps that at 32,767 characters.
     Long ids also flood every traceback. Give big parameters an `ids=`."""

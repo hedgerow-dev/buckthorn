@@ -5,6 +5,8 @@ A policy on top of the verdict. No new analysis: each input is read the way
 (name==version from PyPI) reads it, or an npm:name@version from the npm
 registry as `check` reads a package-lock.json's tarballs, the allowlist is applied the same way, and
 the verdict is mapped to a decision by decide(). Nothing is cached between runs.
+With an OSV snapshot (see osv.py), a name==version spec or lockfile pin it names
+as known malware is blocked without being downloaded.
 """
 
 from __future__ import annotations
@@ -20,12 +22,13 @@ from pathlib import Path
 from packaging.requirements import InvalidRequirement, Requirement
 from packaging.utils import canonicalize_name
 
-from buckthorn import lock, mcp_config
+from buckthorn import lock, mcp_config, osv
 from buckthorn.cli import (
     InputError,
     _apply_allowlist,
     _baseline,
     _check_lockfile,
+    _known_malware,
     _ordered,
     _package_of,
     _printable,
@@ -67,9 +70,12 @@ def resolve_mode(cli_mode: str | None) -> str:
     return mode
 
 
-def decide(verdict: str, mode: str, allow_not_verified: bool = False) -> str:
+def decide(
+    verdict: str, mode: str, allow_not_verified: bool = False, known_malware: bool = False
+) -> str:
     """The decision table, in full:
 
+    known malware (OSV)      -> block, in either mode: a fact, not a heuristic
     clean (info notes only)  -> allow
     flagged                  -> block in block mode, warn in warn mode
     not_verified             -> as flagged; warn (never allow) with allow_not_verified
@@ -77,6 +83,8 @@ def decide(verdict: str, mode: str, allow_not_verified: bool = False) -> str:
     """
     if mode not in MODES:
         raise ValueError(f"unknown mode {mode!r}")
+    if known_malware:
+        return "block"
     if verdict == "clean":
         return "allow"
     if verdict == "not_verified" and allow_not_verified:
@@ -96,6 +104,7 @@ def run(
     resolve_unpinned: bool = False,
     write_allowlist: Path | None = None,
     max_extra_deps: int | None = None,
+    osv_state: osv.State | None = None,
 ) -> dict:
     """Read every target, apply the allowlist, and return the guard report.
 
@@ -106,17 +115,23 @@ def run(
     scan --write-allowlist does (OSError if the file cannot be written).
     A PyPI spec with extras also checks each direct dependency the extras add,
     as an unpinned spec; TooMany when that is more than max_extra_deps in all.
+    osv_state is the known-malware snapshot for this run; None is disabled.
+    osv.SnapshotError, before anything is read or fetched, when it is in use but
+    cannot be consulted for these targets.
     """
     if not targets:
         raise InputError("nothing to guard: give a file, folder or name==version")
     if mode not in MODES:
         raise InputError(f"mode {mode!r}: must be one of {', '.join(MODES)}")
     started = time.monotonic()
+    osv_state = osv_state or osv.State("disabled")
+    osv_state.require({e for target in targets for e in _ecosystems(target)})
+    known_malware = _known_malware(osv_state, allowlist or [])
     # (input, source, name, version, result, the spec whose extras added it)
     entries: list[tuple[str, str, str, str, Result, str | None]] = []
     added: list[tuple[str, str]] = []  # (dependency spec, the spec whose extras add it)
     for target in targets:
-        read, deps = _read(target, cache_dir, verbose, resolve_unpinned)
+        read, deps = _read(target, cache_dir, verbose, known_malware, resolve_unpinned)
         entries.extend((*entry, None) for entry in read)
         added.extend((dep, target) for dep in deps)
     if max_extra_deps is not None and len(added) > max_extra_deps:
@@ -125,7 +140,7 @@ def run(
             f"{max_extra_deps} checked at once; nothing was checked"
         )
     for dep, required_by in added:
-        entries.append((*_release(dep, cache_dir, resolve_unpinned)[0], required_by))
+        entries.append((*_release(dep, cache_dir, known_malware, resolve_unpinned)[0], required_by))
     _mark_joined(entries)
     results = [entry[4] for entry in entries]
     _apply_allowlist(results, allowlist or [])
@@ -136,7 +151,8 @@ def run(
         _apply_allowlist(results, accepted)
     packages = []
     for given, source, name, release, result, required_by in entries:
-        decision = decide(result.verdict, mode, allow_not_verified)
+        known = any(f.rule_id == osv.RULE for f in result.findings)
+        decision = decide(result.verdict, mode, allow_not_verified, known)
         packages.append(
             {
                 "name": name or None,
@@ -169,6 +185,7 @@ def run(
         "reason": next(p["reason"] for p in packages if p["decision"] == decision),
         "mode": mode,
         "allow_not_verified": allow_not_verified,
+        "osv": osv_state.to_json(),
         "packages": packages,
         "summary": {
             "checked": len(packages),
@@ -219,15 +236,19 @@ Entry = tuple[str, str, str, str, Result]  # (input, source, name, version, resu
 
 
 def _read(
-    target: str, cache_dir: Path | None, verbose: bool, resolve_unpinned: bool = False
+    target: str,
+    cache_dir: Path | None,
+    verbose: bool,
+    known_malware: lock.KnownMalware,
+    resolve_unpinned: bool = False,
 ) -> tuple[list[Entry], list[str]]:
     """The entries for one target, and the specs of the dependencies its extras add.
     source is "file" (a local artifact or folder), "lockfile", "pypi" (name==version)
     or "npm" (npm:name@version)."""
     if target.startswith("npm:"):
-        return [_npm_release(target, cache_dir)], []
+        return [_npm_release(target, cache_dir, known_malware)], []
     if not is_local(target):
-        entry, deps = _release(target, cache_dir, resolve_unpinned)
+        entry, deps = _release(target, cache_dir, known_malware, resolve_unpinned)
         return [entry], deps
     path = Path(target)
     if path.is_dir():
@@ -236,7 +257,13 @@ def _read(
         source, results = "file", [scan_file(path)]
     elif path.is_file():
         source = "lockfile"
-        results = _check_lockfile(path, cache_dir, all_files=False, show_progress=verbose)
+        results = _check_lockfile(
+            path,
+            cache_dir,
+            all_files=False,
+            show_progress=verbose,
+            known_malware=known_malware,
+        )
     else:
         raise InputError(f"{target}: no such file or folder")
     if not results:
@@ -259,11 +286,27 @@ def _pinned(spec: str) -> str:
     return ""
 
 
+def _ecosystems(target: str) -> set[str]:
+    """The OSV ecosystems a target is looked up in, decided as _read decides what it is."""
+    if target.startswith("npm:"):
+        return {"npm"}
+    if not is_local(target):
+        return {"pypi"}
+    path = Path(target)
+    if path.is_dir() or path.name.lower().endswith(SCAN_SUFFIXES):
+        return set()
+    return lock.ecosystems(path)
+
+
 def _release(
-    spec: str, cache_dir: Path | None, resolve_unpinned: bool = False
+    spec: str,
+    cache_dir: Path | None,
+    known_malware: lock.KnownMalware,
+    resolve_unpinned: bool = False,
 ) -> tuple[Entry, list[str]]:
-    """name==version, fetched from PyPI and hash-checked. Anything that cannot be
-    fetched or read is not_verified, with the reason. With resolve_unpinned, any
+    """name==version, looked up in the OSV snapshot, then fetched from PyPI and
+    hash-checked. Known malware is not fetched. Anything that cannot be fetched
+    or read is not_verified, with the reason. With resolve_unpinned, any
     other spec is checked at the newest release on PyPI it allows, picked as an
     MCP config's are (not yanked, no pre-release unless only those match).
     Also the specs of the direct dependencies its extras add, if it has extras."""
@@ -281,13 +324,23 @@ def _release(
         return (spec, "pypi", name, "", lock._gap(spec, "", message)), []
     try:
         checked = release or mcp_config._newest(requirement, lock.fetch_url)
+    except lock.FetchError as exc:
+        gap = lock._gap(spec, "", f"could not fetch from PyPI: {exc}")
+        return (spec, "pypi", name, release, gap), []
+    # Looked up at the version that will be fetched, a pin or the one chosen here.
+    known = known_malware("pypi", name, checked)
+    if lock.stops_download(known):
+        return (spec, "pypi", name, checked, Result(f"{name}=={checked}", "", known)), []
+    try:
         # A version chosen here skips yanked files, as pip's choice does; a pin does not.
         result = lock.scan_release(
             name, checked, cache_dir=cache_dir, skip_yanked=not release, match_python=True
         )
     except lock.FetchError as exc:
         gap = lock._gap(spec, "", f"could not fetch from PyPI: {exc}")
+        (gap,) = lock.with_known([gap], known)
         return (spec, "pypi", name, release, gap), []
+    (result,) = lock.with_known([result], known)
     deps: list[str] = []
     if requirement.extras:
         deps, why = _extra_deps(requirement, checked, cache_dir, skip_yanked=not release)
@@ -354,7 +407,7 @@ def _extra_deps(
     return specs, None
 
 
-def _npm_release(target: str, cache_dir: Path | None) -> Entry:
+def _npm_release(target: str, cache_dir: Path | None, known_malware: lock.KnownMalware) -> Entry:
     """npm:name@version (or @tag, or no version: the latest tag) from registry.npmjs.org.
     A semver range, or anything that cannot be fetched or read, is not_verified."""
     try:
@@ -362,7 +415,9 @@ def _npm_release(target: str, cache_dir: Path | None) -> Entry:
     except ValueError as exc:
         return target, "npm", "", "", lock._gap(target, "", f"{exc}; not fetched")
     try:
-        version, result = lock.scan_npm_release(name, wanted, cache_dir=cache_dir)
+        version, result = lock.scan_npm_release(
+            name, wanted, cache_dir=cache_dir, known_malware=known_malware
+        )
     except lock.FetchError as exc:
         message = f"could not fetch from the npm registry: {exc}"
         return target, "npm", name, "", lock._gap(target, "", message)
