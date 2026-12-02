@@ -117,6 +117,12 @@ def main(argv: list[str] | None = None) -> int:
     setup.add_argument(
         "--branch", help="default branch for the push trigger (default: origin's HEAD, else main)"
     )
+    setup.add_argument(
+        "--claude-hook",
+        action="store_true",
+        help="also add the Claude Code hook to .claude/settings.json (as buckthorn hook "
+        "install); then no lockfile is not an error, and the exit code is the worse of the two",
+    )
     guard = sub.add_parser(
         "guard",
         help="allow, warn or block packages, from what scan and check find",
@@ -134,7 +140,7 @@ def main(argv: list[str] | None = None) -> int:
         "target",
         nargs="+",
         help="a wheel, sdist or ./folder (as scan), a lockfile or MCP config (as check), "
-        "or name==version from PyPI",
+        "name==version from PyPI, or npm:name@version (or @tag) from the npm registry",
     )
     guard.add_argument(
         "--mode",
@@ -165,6 +171,12 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="check a spec without ==version at the newest release on PyPI it allows "
         "(default: not_verified). A later release could differ",
+    )
+    guard.add_argument(
+        "--max-extra-deps",
+        type=int,
+        metavar="N",
+        help="an input error (JSON: too_many) when extras add more than N dependencies in all",
     )
     guard.add_argument("--cache-dir", type=Path, metavar="DIR", help="keep downloads here")
     guard.add_argument("--json", action="store_true", help="print the decision as JSON")
@@ -202,7 +214,13 @@ def main(argv: list[str] | None = None) -> int:
 
         return hook_module.command(args)
     if args.command == "init":
-        return init.run(args.path, force=args.force, dry_run=args.dry_run, branch=args.branch)
+        return init.run(
+            args.path,
+            force=args.force,
+            dry_run=args.dry_run,
+            branch=args.branch,
+            claude_hook=args.claude_hook,
+        )
     if args.command == "mcp":
         # The SDK is an optional extra, imported here and nowhere else: every other
         # command must work without it.
@@ -282,11 +300,15 @@ def _guard(args: argparse.Namespace) -> int:
             verbose=args.verbose,
             resolve_unpinned=args.resolve_unpinned,
             write_allowlist=args.write_allowlist,
+            max_extra_deps=args.max_extra_deps,
         )
     except (InputError, OSError, ValueError) as exc:  # an unreadable file, a bad --cache-dir
         print(f"buckthorn: {exc}", file=sys.stderr)
         if args.json or args.format == "json":
-            print(json.dumps({"schema_version": guard.SCHEMA_VERSION, "error": str(exc)}))
+            error = {"schema_version": guard.SCHEMA_VERSION, "error": str(exc)}
+            if isinstance(exc, guard.TooMany):
+                error["too_many"] = True
+            print(json.dumps(error))
         return 2
     if args.json or args.format == "json":
         print(json.dumps(report, indent=2))

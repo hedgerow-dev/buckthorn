@@ -2,8 +2,9 @@ import hashlib
 import json
 
 import pytest
+from packaging.requirements import Requirement
 
-from buckthorn import guard, lock
+from buckthorn import guard, lock, mcp_config
 from buckthorn.cli import InputError, main
 
 SHADOW = "import sys; sys.modules['collections'] = None\n"
@@ -178,6 +179,7 @@ def test_json_schema_is_stable(make_wheel, capsys):
         "input",
         "source",
         "resolved_from",
+        "required_by",
         "path",
         "sha256",
         "verdict",
@@ -518,3 +520,131 @@ def test_a_resolved_version_skips_yanked_files_and_a_pin_does_not(make_wheel, mo
     monkeypatch.setattr(lock, "fetch_url", pypi)
     assert main(["guard", "--resolve-unpinned", "example-pkg"]) == 1
     assert main(["guard", "example-pkg==1.0"]) == 0
+
+
+DEP_WHEEL = "demo_lib-1.2-py3-none-any.whl"
+
+
+def _with_extras(pypi, make_wheel, requires_dist, dep_files):
+    """example-pkg 1.0 (clean) with this Requires-Dist, and demo-lib 1.2 holding dep_files."""
+    clean = make_wheel({"example_pkg/a.py": ""}, WHEEL).read_bytes()
+    pypi.add("example-pkg", "1.0", WHEEL, clean)
+    api = "https://pypi.org/pypi/example-pkg/1.0/json"
+    document = json.loads(pypi.responses[api]) | {"info": {"requires_dist": requires_dist}}
+    pypi.responses[api] = json.dumps(document).encode()
+    data = make_wheel(dep_files, DEP_WHEEL).read_bytes()
+    pypi.add("demo-lib", "1.2", DEP_WHEEL, data)
+    entry = {"filename": DEP_WHEEL, "url": f"{HOST}/{DEP_WHEEL}", "digests": {"sha256": _sha(data)}}
+    _index(pypi, "demo-lib", {"1.2": [entry]})
+
+
+def test_extras_check_the_direct_dependencies_they_add(make_wheel, monkeypatch, capsys):
+    pypi = FakePyPI()
+    requires = ['demo-lib>=1; extra == "fast"', "base-lib", 'other-lib; extra == "slow"']
+    _with_extras(pypi, make_wheel, requires, {"demo_lib.pth": SHADOW})
+    monkeypatch.setattr(lock, "fetch_url", pypi)  # base-lib and other-lib are not served
+    assert main(["guard", "--json", "--resolve-unpinned", "example-pkg[fast]==1.0"]) == 1
+    package, dep = _json(capsys)["packages"]
+    assert (package["name"], package["decision"], package["required_by"]) == (
+        "example-pkg",
+        "allow",
+        None,
+    )
+    assert (dep["name"], dep["version"], dep["input"]) == ("demo-lib", "1.2", "demo-lib>=1")
+    assert (dep["required_by"], dep["resolved_from"]) == ("example-pkg[fast]==1.0", "demo-lib>=1")
+    assert dep["decision"] == "block"
+    assert main(["guard", "--resolve-unpinned", "example-pkg[fast]==1.0"]) == 1
+    assert "A dependency of example-pkg[fast]==1.0." in capsys.readouterr().out
+    # Without --resolve-unpinned the dependency is unpinned, so not_verified.
+    assert main(["guard", "--json", "example-pkg[fast]==1.0"]) == 1
+    assert _json(capsys)["packages"][1]["verdict"] == "not_verified"
+    # No extras asked for: only the package.
+    assert main(["guard", "--json", "--resolve-unpinned", "example-pkg==1.0"]) == 0
+    assert len(_json(capsys)["packages"]) == 1
+
+
+def test_extras_that_ask_for_the_package_own_extras_are_followed(make_wheel, monkeypatch, capsys):
+    pypi = FakePyPI()
+    requires = ['example-pkg[fast]; extra == "all"', 'demo-lib; extra == "fast"']
+    _with_extras(pypi, make_wheel, requires, {"demo_lib.pth": SHADOW})
+    monkeypatch.setattr(lock, "fetch_url", pypi)
+    assert main(["guard", "--json", "--resolve-unpinned", "example-pkg[all]==1.0"]) == 1
+    package, dep = _json(capsys)["packages"]
+    assert (dep["name"], dep["required_by"]) == ("demo-lib", "example-pkg[all]==1.0")
+
+
+def test_more_extra_dependencies_than_the_cap_is_too_many(make_wheel, monkeypatch, capsys):
+    pypi = FakePyPI()
+    _with_extras(pypi, make_wheel, ['demo-lib; extra == "fast"'], {"demo_lib/a.py": ""})
+    monkeypatch.setattr(lock, "fetch_url", pypi)
+    argv = ["guard", "--json", "--resolve-unpinned", "example-pkg[fast]==1.0"]
+    assert main([*argv, "--max-extra-deps", "0"]) == 2
+    error = json.loads(capsys.readouterr().out)
+    assert error["too_many"] is True
+    assert "more than the 0 checked at once" in error["error"]
+    assert main([*argv, "--max-extra-deps", "1"]) == 0
+
+
+@pytest.mark.parametrize(
+    "requires",
+    [
+        ['demo-lib; extra == "fast" and nonsense'],
+        ['demo-lib @ https://example.invalid/d.whl; extra == "fast"'],
+        # pip joins the two ranges; checking each alone could miss the version it picks.
+        ['demo-lib<2; extra == "fast"', 'demo-lib!=1.9; extra == "fast"'],
+    ],
+    ids=["bad-marker", "url", "twice"],
+)
+def test_extra_dependencies_that_cannot_be_read_block(make_wheel, monkeypatch, capsys, requires):
+    pypi = FakePyPI()
+    _with_extras(pypi, make_wheel, requires, {"demo_lib/a.py": ""})
+    monkeypatch.setattr(lock, "fetch_url", pypi)
+    assert main(["guard", "--json", "--resolve-unpinned", "example-pkg[fast]==1.0"]) == 1
+    (package,) = _json(capsys)["packages"]
+    assert package["verdict"] == "not_verified"
+    assert "the dependencies its extras add could not be read" in json.dumps(package)
+
+
+def test_extra_metadata_from_a_file_is_read_from_the_file_guard_picks(monkeypatch, tmp_path):
+    seen = []
+
+    def scan_release(name, version, **kwargs):
+        seen.append(kwargs)
+        raise lock.FetchError("not served")
+
+    monkeypatch.setattr(lock, "scan_release", scan_release)
+    resolver = mcp_config._Resolver(lock.fetch_url, tmp_path, match_python=True, skip_yanked=True)
+    with pytest.raises(mcp_config._SkipVersion):
+        resolver._requires_from_artifact("example-pkg", "1.0")
+    assert (seen[0]["match_python"], seen[0]["skip_yanked"]) == (True, True)
+    built = []
+
+    class Recording(mcp_config._Resolver):
+        def __init__(self, *args, **kwargs):
+            built.append(kwargs)
+            super().__init__(*args, **kwargs)
+
+        def _dependency_strings(self, name, version):
+            return ['demo-lib; extra == "fast"'], None
+
+    monkeypatch.setattr(mcp_config, "_Resolver", Recording)
+    requirement = Requirement("example-pkg[fast]")
+    assert guard._extra_deps(requirement, "1.0", None, skip_yanked=True) == (["demo-lib"], None)
+    assert built == [{"match_python": True, "skip_yanked": True}]
+
+
+def test_a_package_asked_for_in_different_ways_across_targets_is_not_verified(
+    make_wheel, monkeypatch, capsys
+):
+    pypi = FakePyPI()
+    _with_extras(pypi, make_wheel, ['demo-lib>=1; extra == "fast"'], {"demo_lib/a.py": ""})
+    monkeypatch.setattr(lock, "fetch_url", pypi)
+    argv = ["guard", "--json", "--resolve-unpinned", "example-pkg[fast]==1.0"]
+    # demo-lib==1.2 as a target, demo-lib>=1 from the extras: pip joins them.
+    assert main([*argv, "demo-lib==1.2"]) == 1
+    joined = [p for p in _json(capsys)["packages"] if p["name"] == "demo-lib"]
+    assert len(joined) == 2
+    assert all(p["verdict"] == "not_verified" for p in joined)
+    assert "asked for in 2 different ways" in joined[0]["reason"]
+    # The same constraint twice is one way: checked as usual.
+    assert main([*argv, "demo-lib>=1"]) == 0

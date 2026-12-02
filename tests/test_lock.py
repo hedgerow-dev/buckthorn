@@ -79,6 +79,9 @@ def test_parse_requirements_with_hashes(tmp_path):
         "-e ./local",
         "-r other.txt",
         "git+https://github.com/x/y",
+        # pip installs a file matching any hash listed: sha256 alone is not the whole pin.
+        "requests==2.32.3 --hash=sha512:" + "e" * 128 + " --hash=sha256:aaa",
+        "requests==2.32.3 --hash=sha384:" + "e" * 96,
     ],
 )
 def test_requirements_lines_that_cannot_be_checked_say_so(tmp_path, line):
@@ -86,6 +89,24 @@ def test_requirements_lines_that_cannot_be_checked_say_so(tmp_path, line):
     path.write_text(line + "\n")
     (pin,) = lock.parse(path)
     assert pin.problem
+    assert not pin.files
+
+
+@pytest.mark.parametrize(
+    ("text", "lines"),
+    [
+        # A comment ends at the line's end: its backslash does not hide the next line.
+        ("# note \\\nevil-pkg==1.0\n", ["evil-pkg==1.0"]),
+        ("demo-lib==1.0  # note \\\nevil-pkg==1.0\n", ["demo-lib==1.0", "evil-pkg==1.0"]),
+        ("demo-lib==1.0 \\\n  --hash=sha256:aa\n", ["demo-lib==1.0   --hash=sha256:aa"]),
+        ("demo-lib==1.0 \\\n# between\nother==2\n", ["demo-lib==1.0", "other==2"]),
+        ("demo-lib==1.0 \\", ["demo-lib==1.0"]),
+        # Only the one continuation backslash goes: not a leading one, not a second.
+        ("\\demo-lib==1.0 \\\\\nx\n", ["\\demo-lib==1.0 \\x"]),
+    ],
+)
+def test_requirement_lines_join_continuations_as_pip_does(text, lines):
+    assert lock.requirement_lines(text) == lines
 
 
 def test_parse_uv_lock(tmp_path):

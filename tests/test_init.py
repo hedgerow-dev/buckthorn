@@ -1,3 +1,4 @@
+import json
 import os
 import re
 from pathlib import Path
@@ -471,3 +472,100 @@ def test_symlink_planted_after_the_first_check_is_refused(tmp_path, monkeypatch,
     assert "symlink" in capsys.readouterr().err
     assert outside.read_text() == "mine\n"
     assert (root / ".pre-commit-config.yaml").is_symlink()
+
+
+# --- init --claude-hook ------------------------------------------------------------------------
+
+
+def _handler(timeout: int) -> dict:
+    return {
+        "type": "command",
+        "command": "buckthorn hook claude",
+        "timeout": timeout,
+        "onFailure": "block",
+    }
+
+
+HOOK_GROUPS = [
+    {"matcher": "Bash", "hooks": [_handler(120)]},
+    {"matcher": "Edit|Write|MultiEdit|NotebookEdit", "hooks": [_handler(30)]},
+]
+
+
+def _hook_settings(root: Path) -> dict:
+    return json.loads((root / ".claude" / "settings.json").read_text())
+
+
+def test_claude_hook_installs_the_hook_too(tmp_path):
+    root = _repo(tmp_path, {"uv.lock": ""})
+    assert main(["init", str(root), "--claude-hook"]) == 0
+    assert (root / WORKFLOW).is_file()
+    assert _hook_settings(root) == {"hooks": {"PreToolUse": HOOK_GROUPS}}
+
+
+def test_claude_hook_is_idempotent(tmp_path, capsys):
+    root = _repo(tmp_path, {"uv.lock": ""})
+    assert main(["init", str(root), "--claude-hook"]) == 0
+    before = _snapshot(root)
+    capsys.readouterr()
+    assert main(["init", str(root), "--claude-hook"]) == 0
+    out = capsys.readouterr().out
+    assert "already set up" in out and "the hook is already set up" in out
+    assert _snapshot(root) == before
+
+
+def test_claude_hook_dry_run_writes_nothing(tmp_path, capsys):
+    root = _repo(tmp_path, {"uv.lock": ""})
+    before = _snapshot(root)
+    assert main(["init", str(root), "--claude-hook", "--dry-run"]) == 0
+    assert _snapshot(root) == before
+    assert not (root / ".claude").exists()
+    assert '"matcher": "Edit|Write|MultiEdit|NotebookEdit"' in capsys.readouterr().out
+
+
+def test_claude_hook_without_a_lockfile_is_a_note(tmp_path, capsys):
+    root = _repo(tmp_path, {"README.md": ""})
+    assert main(["init", str(root), "--claude-hook"]) == 0
+    assert "no lockfile the Action reads, so no workflow was written" in capsys.readouterr().out
+    assert not (root / WORKFLOW).exists()
+    assert _hook_settings(root) == {"hooks": {"PreToolUse": HOOK_GROUPS}}
+    assert main(["init", str(root)]) == 2  # without it, init behaves as before
+
+
+def test_claude_hook_upgrades_a_bash_only_entry(tmp_path):
+    root = _repo(tmp_path, {"uv.lock": ""})
+    old = {"model": "x", "hooks": {"PreToolUse": HOOK_GROUPS[:1]}}
+    (root / ".claude").mkdir()
+    (root / ".claude" / "settings.json").write_text(json.dumps(old))
+    assert main(["init", str(root), "--claude-hook"]) == 0
+    assert _hook_settings(root) == {"model": "x", "hooks": {"PreToolUse": HOOK_GROUPS}}
+
+
+def test_claude_hook_with_a_bad_branch_writes_nothing(tmp_path):
+    root = _repo(tmp_path, {"uv.lock": ""})
+    before = _snapshot(root)
+    assert main(["init", str(root), "--claude-hook", "--branch", "bad..name"]) == 2
+    assert _snapshot(root) == before
+    assert not (root / ".claude").exists()
+
+
+def test_claude_hook_exit_code_is_the_worse_part(tmp_path):
+    root = _repo(tmp_path / "a", {"uv.lock": ""})
+    (root / ".claude").mkdir()
+    (root / ".claude" / "settings.json").write_text("{not json")
+    assert main(["init", str(root), "--claude-hook"]) == 2
+    assert (root / WORKFLOW).is_file()  # the workflow part still ran
+    other = _repo(tmp_path / "b", {"uv.lock": "", WORKFLOW: "edited by hand\n"})
+    assert main(["init", str(other), "--claude-hook"]) == 1
+    assert _hook_settings(other)["hooks"]["PreToolUse"] == HOOK_GROUPS
+
+
+@pytest.mark.skipif(not hasattr(os, "symlink") or os.name == "nt", reason="needs symlinks")
+def test_claude_hook_is_not_written_when_init_fails_on_bad_input(tmp_path, capsys):
+    root = _repo(tmp_path / "repo", {"uv.lock": ""})
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (root / ".github").symlink_to(outside)  # init refuses to write through it: bad input
+    assert main(["init", str(root), "--claude-hook"]) == 2
+    assert "symlink" in capsys.readouterr().err
+    assert not (root / ".claude").exists()

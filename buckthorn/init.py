@@ -267,27 +267,55 @@ def _branch(root: Path) -> str:
     return match[1] if match and _valid_branch(match[1]) else "main"
 
 
-def run(root: Path, force: bool = False, dry_run: bool = False, branch: str | None = None) -> int:
+def run(
+    root: Path,
+    force: bool = False,
+    dry_run: bool = False,
+    branch: str | None = None,
+    claude_hook: bool = False,
+) -> int:
     """0 set up (or already set up), 1 the workflow file differs and --force was
-    not given (nothing written), 2 bad input or no supported lockfile."""
-    try:
-        return _run(root, force, dry_run, branch)
-    except (OSError, UnicodeDecodeError) as exc:  # a folder in the way, a file not UTF-8
-        print(f"buckthorn: {exc}", file=sys.stderr)
-        return 2
-    except InitError as exc:
-        print(f"buckthorn: {exc}", file=sys.stderr)
-        return 2
+    not given (nothing written), 2 bad input or no supported lockfile.
 
-
-def _run(root: Path, force: bool, dry_run: bool, branch: str | None) -> int:
+    claude_hook also adds the Claude Code hook to the repo's .claude/settings.json,
+    as `buckthorn hook install` does (same codes, same --force and --dry-run). Then
+    no lockfile is a note, not an error, and the exit code is the worse of the two.
+    """
     if branch is not None and not _valid_branch(branch):
-        raise InitError(f"--branch {branch!r}: not a branch name init accepts")
+        print(f"buckthorn: --branch {branch!r}: not a branch name init accepts", file=sys.stderr)
+        return 2  # bad input: nothing is written, the hook neither
+    try:
+        code = _run(root, force, dry_run, branch, claude_hook)
+    except (OSError, UnicodeDecodeError, InitError) as exc:
+        # A folder in the way, a file not UTF-8, a symlink: bad input, as --branch is,
+        # so the hook is not written either.
+        print(f"buckthorn: {exc}", file=sys.stderr)
+        return 2
+    if claude_hook and root.is_dir():
+        code = max(code, _claude_hook(root, force, dry_run))
+    return code
+
+
+def _claude_hook(root: Path, force: bool, dry_run: bool) -> int:
+    from buckthorn import hook  # hook builds on cli, which imports this module
+    from buckthorn.cli import InputError
+
+    try:
+        return hook.install(root / ".claude" / "settings.json", None, force, dry_run)
+    except InputError as exc:
+        print(f"buckthorn: {exc}", file=sys.stderr)
+        return 2
+
+
+def _run(root: Path, force: bool, dry_run: bool, branch: str | None, claude_hook: bool) -> int:
     if not root.is_dir():
         raise InitError(f"{root}: not a folder")
     lockfiles, skipped = find_lockfiles(root)
     for rel, why in skipped:
         print(f"skipped {rel}: {why}")
+    if not lockfiles and claude_hook:
+        print(f"{root}: no lockfile the Action reads, so no workflow was written")
+        return 0
     if not lockfiles:
         raise InitError(
             f"{root}: no lockfile the Action reads (hash-pinned requirements*.txt, uv.lock, "

@@ -557,9 +557,14 @@ class _Resolver:
     gap, rather than replaced with an older release that happens to say more.
     """
 
-    def __init__(self, fetch: lock.Fetch, cache: Path) -> None:
+    def __init__(
+        self, fetch: lock.Fetch, cache: Path, match_python: bool = False, skip_yanked: bool = False
+    ) -> None:
         self.fetch = fetch
         self.cache = cache
+        # How a file is picked when metadata is read from an artifact (lock.scan_release).
+        self.match_python = match_python
+        self.skip_yanked = skip_yanked
         self.projects: dict[str, dict] = {}
         self.dep_cache: dict[tuple[str, str], tuple[list[str] | None, str | None]] = {}
         self.scans: dict[tuple[str, str], Result] = {}
@@ -774,7 +779,14 @@ class _Resolver:
         self, name: str, version: str
     ) -> tuple[list[str] | None, str | None]:
         try:
-            result = lock.scan_release(name, version, fetch=self.fetch, cache_dir=self.cache)
+            result = lock.scan_release(
+                name,
+                version,
+                fetch=self.fetch,
+                cache_dir=self.cache,
+                skip_yanked=self.skip_yanked,
+                match_python=self.match_python,
+            )
         except lock.FetchError as exc:
             raise _SkipVersion(str(exc)) from exc
         self.scans[(canonicalize_name(name), version)] = result
