@@ -925,6 +925,7 @@ def test_install_merges_and_keeps_everything_else(project):
     assert settings["hooks"]["PreToolUse"] == [other, *BOTH]
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="no Unix file modes on Windows")
 def test_a_new_settings_file_follows_the_umask(project):
     old = os.umask(0o077)
     try:
@@ -1068,7 +1069,8 @@ def test_settings_path_and_file_mode_are_kept(project):
     path.write_text("{}")
     os.chmod(path, 0o600)
     assert main(["hook", "install", "--settings", str(path)]) == 0
-    assert os.stat(path).st_mode & 0o777 == 0o600
+    if sys.platform != "win32":  # no Unix file modes on Windows
+        assert os.stat(path).st_mode & 0o777 == 0o600
     assert json.loads(path.read_text())["hooks"]["PreToolUse"][0]["hooks"] == [ENTRY]
 
 
@@ -1451,17 +1453,18 @@ def test_requirements_outside_the_project_or_linked_are_not_checked(monkeypatch,
     (project / "real").mkdir()
     (project / "real" / "requirements.txt").write_text("demo-lib\n")
     (project / "via").symlink_to(project / "real")
-    os.mkfifo(project / "pipe.txt")
     cases = {
         "../outside/requirements.txt": "has a .. in its path",
-        str(outside / "requirements.txt"): "outside the project",
+        (outside / "requirements.txt").as_posix(): "outside the project",
         "linked.txt": "symlink",
         "alias.txt": "symlink",
         "via/requirements.txt": "goes through a symlink",
-        "pipe.txt": "not a regular file",
         "missing.txt": "could not be read",
         "https://example.invalid/r.txt": "by URL",
     }
+    if hasattr(os, "mkfifo"):
+        os.mkfifo(project / "pipe.txt")
+        cases["pipe.txt"] = "not a regular file"
     for file, expected in cases.items():
         out = _run(monkeypatch, capsys, _event(f"pip install -r {file}", cwd=str(project)))
         assert out["permissionDecision"] == "ask", file
@@ -2053,6 +2056,22 @@ def test_a_home_path_is_expanded_before_links_are_resolved(monkeypatch, capsys, 
     assert out["permissionDecision"] == "deny"
 
 
+@pytest.mark.parametrize("home_var", ["HOME", "USERPROFILE"])
+def test_a_home_path_is_read_against_home_and_userprofile(
+    monkeypatch, capsys, tmp_path, symlink, home_var
+):
+    # Git Bash on Windows: HOME and USERPROFILE can name different folders.
+    for var in ("HOME", "USERPROFILE"):
+        monkeypatch.setenv(var, str(tmp_path / var))
+        (tmp_path / var).mkdir()
+    home = tmp_path / home_var
+    (home / ".claude").mkdir()
+    (home / ".claude" / "settings.json").write_text("{}")
+    symlink(home / "notes.json", home / ".claude" / "settings.json")
+    out = _run(monkeypatch, capsys, _edit("~/notes.json", cwd=str(tmp_path)))
+    assert out["permissionDecision"] == "deny"
+
+
 @pytest.mark.parametrize(
     "command",
     [
@@ -2462,7 +2481,8 @@ def test_proxy_and_tls_variables_are_not_checked(monkeypatch, capsys, tmp_path, 
     monkeypatch.setenv(name, f"http://u:{SECRET}@example.invalid")
     for install in ("pip install demo-lib", "npm i demo-lib"):
         out = _run(monkeypatch, capsys, _event(install, cwd=str(tmp_path)))
-        assert f"{name} is set" in out["permissionDecisionReason"]
+        # Windows reads environment names in upper case.
+        assert f"{name} is set".lower() in out["permissionDecisionReason"].lower()
         assert SECRET not in json.dumps(out)
     assert fake.calls == []
 
@@ -2554,10 +2574,11 @@ def test_a_tool_config_that_is_a_fifo_or_too_deep_is_not_checked(
 ):
     fake = _guard(monkeypatch, _report("allow"))
     command = "pipenv install demo-lib" if name == "Pipfile" else "uv add demo-lib"
-    os.mkfifo(tmp_path / name)  # a plain read would wait for a writer
-    out = _run(monkeypatch, capsys, _event(command, cwd=str(tmp_path)))
-    assert f"{name} could not be read" in out["permissionDecisionReason"]
-    (tmp_path / name).unlink()
+    if hasattr(os, "mkfifo"):
+        os.mkfifo(tmp_path / name)  # a plain read would wait for a writer
+        out = _run(monkeypatch, capsys, _event(command, cwd=str(tmp_path)))
+        assert f"{name} could not be read" in out["permissionDecisionReason"]
+        (tmp_path / name).unlink()
     (tmp_path / name).write_text("a = " + "[" * 5000 + "]" * 5000 + "\n")
     out = _run(monkeypatch, capsys, _event(command, cwd=str(tmp_path)))
     assert out["permissionDecision"] == "ask"
