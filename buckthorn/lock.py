@@ -2,7 +2,7 @@
 
 Network goes only to pypi.org (the JSON API, to find the file a pinned hash
 belongs to when the lockfile does not give its URL), files.pythonhosted.org
-(the file itself), for package-lock.json registry.npmjs.org, and for
+(the file itself), for package-lock.json and npm name@version registry.npmjs.org, and for
 packages.lock.json and packages.config api.nuget.org, over https, with
 redirects elsewhere refused. Nothing is read until its hash matches the
 lockfile, except from packages.config, which pins no hash.
@@ -36,8 +36,10 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from packaging.specifiers import InvalidSpecifier, SpecifierSet
 from packaging.tags import Tag, sys_tags
 from packaging.utils import InvalidWheelFilename, parse_wheel_filename
+from packaging.version import Version
 
 from buckthorn import nuget
 from buckthorn.findings import Finding, Result, Severity
@@ -81,6 +83,7 @@ class Pin:
     files: list[PinnedFile] = field(default_factory=list)
     problem: str | None = None  # why this pin cannot be checked; reported as not_verified
     skip: bool = False  # the project itself or a local workspace member, not a dependency
+    spec: str = ""  # a requirements line's spec as written: extras kept, marker dropped
 
     @property
     def label(self) -> str:
@@ -104,12 +107,31 @@ def parse(path: Path) -> list[Pin]:
     )
 
 
+_COMMENT = re.compile(r"(^|\s+)#.*$")
+
+
+def requirement_lines(text: str) -> list[str]:
+    """A requirements file's lines: continuations joined, then comments and blank
+    lines dropped, as pip's join_lines does: a line with a comment ends there, even
+    with a backslash at its end, so it never hides the next line."""
+    joined: list[str] = []
+    pending: list[str] = []
+    for raw in text.splitlines():
+        if raw.endswith("\\") and not _COMMENT.search(raw):
+            # Only the continuation backslash. pip strips every backslash at either end;
+            # one left here makes the line fail to parse, which is the stricter way.
+            pending.append(raw[:-1])
+            continue
+        joined.append("".join(pending) + (" " + raw if pending and _COMMENT.search(raw) else raw))
+        pending = []
+    if pending:
+        joined.append("".join(pending))
+    return [line for raw in joined if (line := _COMMENT.sub("", raw).strip())]
+
+
 def _parse_requirements(text: str) -> list[Pin]:
     pins = []
-    for raw in re.sub(r"\\\r?\n", " ", text).splitlines():
-        line = re.sub(r"(^|\s)#.*$", "", raw).strip()
-        if not line:
-            continue
+    for line in requirement_lines(text):
         if line.startswith(("-r", "--requirement", "-c", "--constraint")):
             pins.append(Pin(line, "", problem="includes another file, which was not read"))
         elif line.startswith(("-e", "--editable")):
@@ -118,15 +140,22 @@ def _parse_requirements(text: str) -> list[Pin]:
             continue  # --index-url and other options
         else:
             hashes = re.findall(r"--hash[=\s]+sha256:([0-9A-Fa-f]+)", line)
+            algorithms = re.findall(r"--hash[=\s]+([^:\s]*)", line)
             spec = re.split(r"\s--hash", line)[0].split(";")[0].strip()
             match = re.fullmatch(r"([A-Za-z0-9][A-Za-z0-9._-]*)(\[[^\]]*\])?\s*===?\s*(\S+)", spec)
-            if not match:
-                pins.append(Pin(spec, "", problem="not pinned with ==, so not checked"))
+            if any(a != "sha256" for a in algorithms):
+                # pip accepts a file matching any hash listed: one checked here must
+                # not stand for another that is not.
+                problem = "a --hash other than sha256, so not checked"
+                pins.append(Pin(match[1] if match else spec, "", problem=problem, spec=spec))
+            elif not match:
+                pins.append(Pin(spec, "", problem="not pinned with ==, so not checked", spec=spec))
             elif not hashes:
                 problem = "no --hash, so the artifact to check is unknown"
-                pins.append(Pin(match[1], match[3], problem=problem))
+                pins.append(Pin(match[1], match[3], problem=problem, spec=spec))
             else:
-                pins.append(Pin(match[1], match[3], [PinnedFile(h.lower()) for h in hashes]))
+                files = [PinnedFile(h.lower()) for h in hashes]
+                pins.append(Pin(match[1], match[3], files, spec=spec))
     return pins
 
 
@@ -274,27 +303,42 @@ def _installable_here(files: list[tuple[str, str, str]]) -> list[tuple[str, str,
 
 
 def scan_release(
-    name: str, version: str, fetch: Fetch | None = None, cache_dir: Path | None = None
+    name: str,
+    version: str,
+    fetch: Fetch | None = None,
+    cache_dir: Path | None = None,
+    skip_yanked: bool = False,
+    match_python: bool = False,
 ) -> Result:
     """Fetch and scan the file of name==version this machine would install.
 
+    match_python passes over a file whose requires_python excludes this Python, as
+    pip does. skip_yanked passes over yanked files too, as pip does for a version it
+    chose itself (an exact pin installs even a yanked file).
     FetchError when the release cannot be read from PyPI or has no such file.
     """
-    return _scan_release(name, version, fetch, cache_dir)[0]
+    return _scan_release(name, version, fetch, cache_dir, skip_yanked, match_python)[0]
 
 
 def _scan_release(
-    name: str, version: str, fetch: Fetch | None, cache_dir: Path | None
+    name: str,
+    version: str,
+    fetch: Fetch | None,
+    cache_dir: Path | None,
+    skip_yanked: bool = False,
+    match_python: bool = False,
 ) -> tuple[Result, bytes | None]:
     """scan_release, plus the hash-checked bytes that were scanned (None if none were)."""
     fetch = fetch or fetch_url
     usable = [
         (filename, sha, url)
-        for sha, (filename, url) in _release_files(Pin(name, version), fetch).items()
+        for sha, filename, url, requires, yanked in _release_entries(Pin(name, version), fetch)
         if _SHA256.match(sha)
         and _SAFE_FILENAME.match(filename)
         and filename.lower().endswith(ARTIFACT_SUFFIXES)
         and allowed_url(url)
+        and (not match_python or _python_allows(requires))
+        and not (skip_yanked and yanked)
     ]
     chosen = _installable_here(usable)
     if not chosen:
@@ -305,17 +349,39 @@ def _scan_release(
 
 
 def _release_files(pin: Pin, fetch: Fetch) -> dict[str, tuple[str, str]]:
+    return {sha: (filename, url) for sha, filename, url, *_ in _release_entries(pin, fetch)}
+
+
+def _release_entries(pin: Pin, fetch: Fetch) -> list[tuple[str, str, str, object, bool]]:
+    """(sha256, filename, url, requires_python, yanked) for each file of the release."""
     name = urllib.parse.quote(pin.name, safe="")
     version = urllib.parse.quote(pin.version, safe="")
     raw = fetch(f"https://pypi.org/pypi/{name}/{version}/json", MAX_INDEX_BYTES)
     try:
-        entries = json.loads(raw)["urls"]
-        return {
-            str(e["digests"]["sha256"]).lower(): (str(e["filename"]), str(e["url"]))
-            for e in entries
-        }
-    except (ValueError, KeyError, TypeError) as exc:
+        return [
+            (
+                str(e["digests"]["sha256"]).lower(),
+                str(e["filename"]),
+                str(e["url"]),
+                e.get("requires_python"),
+                bool(e.get("yanked")),
+            )
+            for e in json.loads(raw)["urls"]
+        ]
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
         raise FetchError(f"unexpected index response: {exc}") from exc
+
+
+def _python_allows(requires: object) -> bool:
+    """False when requires_python is a specifier this Python is outside of."""
+    if not isinstance(requires, str) or not requires.strip():
+        return True
+    try:
+        spec = SpecifierSet(requires)
+    except InvalidSpecifier:
+        return True
+    version = Version(f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}")
+    return spec.contains(version, prereleases=True)
 
 
 def _fetch_and_scan(
@@ -618,6 +684,69 @@ def _check_npm(
             if sha512 in verified:
                 fetched_at[key] = cache / sha512 / filename
     return results
+
+
+_NPM_EXACT = re.compile(
+    r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?"
+)
+_NPM_TAG = re.compile(r"[A-Za-z][A-Za-z0-9._-]*")
+_SHA1 = re.compile(r"[0-9a-f]{40}")
+
+
+def npm_spec(spec: str) -> tuple[str, str]:
+    """(name, exact version or dist-tag) from name, name@1.0.0, name@tag or
+    @scope/name[@...]; no version is the latest tag. ValueError for anything else,
+    a semver range included: there is no range resolver here."""
+    at = spec.find("@", 1)
+    name, wanted = (spec[:at], spec[at + 1 :]) if at > 0 else (spec, "latest")
+    if not (_NPM_NAME.fullmatch(name) and len(name) <= 214):
+        raise ValueError("not an npm package name")
+    if name.lower().endswith((".tgz", ".tar", ".tar.gz")):
+        raise ValueError("a local tarball to npm, not a registry package")
+    if re.match(r"[vV]\d|[vV]?[xX](\.|$)", wanted):
+        raise ValueError("a version range (npm reads v1, vx and x as ranges)")
+    if not (
+        _NPM_EXACT.fullmatch(wanted) or (_NPM_TAG.fullmatch(wanted) and wanted not in ("x", "X"))
+    ):
+        raise ValueError("a version range or other form that is not an exact version or a tag")
+    return name, wanted
+
+
+def scan_npm_release(
+    name: str, wanted: str, fetch: Fetch | None = None, cache_dir: Path | None = None
+) -> tuple[str, Result]:
+    """The version of an npm package at an exact version or a dist-tag, and the scan
+    of its registry tarball, checked against the registry's dist.integrity (sha512)
+    before it is read, as a lockfile's tarballs are. dist.shasum (sha1) is used only
+    when there is no integrity at all: an integrity with no sha512 is not checked.
+
+    FetchError when the registry document cannot be read or has no such version.
+    """
+    fetch = fetch or fetch_url
+    raw = fetch(f"https://registry.npmjs.org/{urllib.parse.quote(name, safe='@')}", MAX_INDEX_BYTES)
+    try:
+        document = json.loads(raw)
+        versions, tags = document["versions"], document.get("dist-tags") or {}
+        version = wanted if _NPM_EXACT.fullmatch(wanted) else tags.get(wanted)
+        if not isinstance(version, str) or version not in versions:
+            raise FetchError(f"no version {wanted} of {name} on the registry")
+        dist = versions[version]["dist"]
+        url, integrity, shasum = dist.get("tarball"), dist.get("integrity"), dist.get("shasum")
+    except (ValueError, KeyError, TypeError, AttributeError, RecursionError) as exc:
+        raise FetchError(f"unexpected registry response: {type(exc).__name__}") from exc
+    sha, algorithm = _sha512_of(integrity), "sha512"
+    if integrity is None and isinstance(shasum, str) and _SHA1.fullmatch(shasum):
+        sha, algorithm = shasum, "sha1"
+    if not sha:
+        raise FetchError(f"{name}@{version} has no sha512 integrity or shasum on the registry")
+    fetched = _npm_tarball(url) if allowed_url(url, _NPM_HOSTS) else None
+    if fetched is None or fetched[:2] != (name, version):
+        raise FetchError(f"{name}@{version}'s tarball is not a plain registry.npmjs.org URL")
+    with tempfile.TemporaryDirectory(prefix="buckthorn-") as tmp:
+        label = f"{name}-{version}.tgz"
+        cache = cache_dir or Path(tmp)
+        scanned = _fetch_and_scan(fetched[2], sha, str(url), fetch, cache, algorithm, label)
+        return version, scanned[0]
 
 
 def _bundled_in(
@@ -964,8 +1093,14 @@ def fetch_url(url: str, max_bytes: int) -> bytes:
     if not allowed_url(url, _ALLOWED_HOSTS | _NPM_HOSTS | _NUGET_HOSTS):
         raise FetchError(f"{url} is not on PyPI, the npm registry or nuget.org")
     opener = urllib.request.build_opener(_PyPIOnlyRedirects)
+    headers = {"User-Agent": "buckthorn"}
+    parts = urllib.parse.urlparse(url)
+    if parts.hostname in _NPM_HOSTS and "/-/" not in parts.path:
+        # The abbreviated package document (dist-tags, versions, dist), so a package
+        # with thousands of versions stays under max_bytes.
+        headers["Accept"] = "application/vnd.npm.install-v1+json; q=1.0, application/json; q=0.8"
     # S310: https and the host were checked above, and redirects are checked too.
-    request = urllib.request.Request(url, headers={"User-Agent": "buckthorn"})  # noqa: S310
+    request = urllib.request.Request(url, headers=headers)  # noqa: S310
     try:
         with opener.open(request, timeout=60) as response:  # noqa: S310
             data = response.read(max_bytes + 1)

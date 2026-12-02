@@ -22,7 +22,6 @@ from __future__ import annotations
 import json
 import re
 import shlex
-import sys
 import tempfile
 import urllib.parse
 from collections.abc import Callable
@@ -32,7 +31,7 @@ from pathlib import Path
 
 from packaging.markers import UndefinedComparison, UndefinedEnvironmentName, default_environment
 from packaging.requirements import InvalidRequirement, Requirement
-from packaging.specifiers import InvalidSpecifier, SpecifierSet
+from packaging.specifiers import SpecifierSet
 from packaging.utils import canonicalize_name
 from packaging.version import InvalidVersion, Version
 
@@ -558,9 +557,14 @@ class _Resolver:
     gap, rather than replaced with an older release that happens to say more.
     """
 
-    def __init__(self, fetch: lock.Fetch, cache: Path) -> None:
+    def __init__(
+        self, fetch: lock.Fetch, cache: Path, match_python: bool = False, skip_yanked: bool = False
+    ) -> None:
         self.fetch = fetch
         self.cache = cache
+        # How a file is picked when metadata is read from an artifact (lock.scan_release).
+        self.match_python = match_python
+        self.skip_yanked = skip_yanked
         self.projects: dict[str, dict] = {}
         self.dep_cache: dict[tuple[str, str], tuple[list[str] | None, str | None]] = {}
         self.scans: dict[tuple[str, str], Result] = {}
@@ -775,7 +779,14 @@ class _Resolver:
         self, name: str, version: str
     ) -> tuple[list[str] | None, str | None]:
         try:
-            result, data = lock._scan_release(name, version, self.fetch, self.cache)
+            result, data = lock._scan_release(
+                name,
+                version,
+                self.fetch,
+                self.cache,
+                skip_yanked=self.skip_yanked,
+                match_python=self.match_python,
+            )
         except lock.FetchError as exc:
             raise _SkipVersion(str(exc)) from exc
         self.scans[(canonicalize_name(name), version)] = result
@@ -833,7 +844,7 @@ def _installable(files: list) -> bool:
     for entry in files:
         if not isinstance(entry, dict) or entry.get("yanked"):
             continue
-        if not _python_allows(entry.get("requires_python")):
+        if not lock._python_allows(entry.get("requires_python")):
             continue
         filename = str(entry.get("filename") or "")
         digests = entry.get("digests") if isinstance(entry.get("digests"), dict) else {}
@@ -848,17 +859,6 @@ def _installable(files: list) -> bool:
             continue
         usable.append((filename, sha, url))
     return bool(lock._installable_here(usable))
-
-
-def _python_allows(requires: object) -> bool:
-    if not isinstance(requires, str) or not requires.strip():
-        return True
-    try:
-        spec = SpecifierSet(requires)
-    except InvalidSpecifier:
-        return True
-    version = Version(f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}")
-    return spec.contains(version, prereleases=True)
 
 
 def _requires_from_index(document: dict) -> list[str] | object:
