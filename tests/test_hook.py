@@ -2517,12 +2517,23 @@ def test_a_lockfile_that_vanishes_before_its_time_is_read_is_not_checked(
 ):
     _files(tmp_path, ["pyproject.toml", "uv.lock"], older=["pyproject.toml"])
     real_stat = hook.Path.stat
+    real_is_file = hook.Path.is_file
+    state = {"armed": False}
+
+    def is_file(self, *args, **kwargs):
+        # Python 3.11 implements is_file() with self.stat(); the lock file
+        # must still look present here and only vanish afterwards.
+        result = real_is_file(self, *args, **kwargs)
+        if self.name == "uv.lock" and result:
+            state["armed"] = True
+        return result
 
     def stat(self, *args, **kwargs):
-        if self.name == "uv.lock" and not kwargs and not args:
+        if self.name == "uv.lock" and state["armed"] and not kwargs and not args:
             raise FileNotFoundError(self)
         return real_stat(self, *args, **kwargs)
 
+    monkeypatch.setattr(hook.Path, "is_file", is_file)
     monkeypatch.setattr(hook.Path, "stat", stat)
     out = _run(monkeypatch, capsys, _event("uv sync", cwd=str(tmp_path)))
     assert out["permissionDecision"] == "ask"
