@@ -11,7 +11,7 @@ Nothing is installed, imported or run.
 
 ![License MIT](https://img.shields.io/badge/license-MIT-013D5A?style=flat-square&labelColor=013D5A)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-013D5A?style=flat-square&labelColor=013D5A)
-![Status 0.3.0](https://img.shields.io/badge/status-0.3.0-708C69?style=flat-square&labelColor=013D5A)
+![Status 0.4.0](https://img.shields.io/badge/status-0.4.0-708C69?style=flat-square&labelColor=013D5A)
 ![Code it runs: none](https://img.shields.io/badge/code_it_runs-none-F4A25B?style=flat-square&labelColor=013D5A)
 
 </div>
@@ -44,7 +44,7 @@ code is in that diff.
 released that day, dependencies included. `buckthorn check .mcp.json` reads
 that install set.
 
-**Before an install** (next release). `buckthorn guard` turns a verdict into
+**Before an install.** `buckthorn guard` turns a verdict into
 allow, warn or block, and a [Claude Code hook](#in-claude-code-best-effort-hook)
 runs it before an agent's `pip install` or `npm install`. An optional
 [known-malware snapshot](#known-malware-snapshot-optional) checks OSV's
@@ -81,9 +81,7 @@ buckthorn scan --format json ./dist                # machine-readable
 - By default `check` reads the file this machine would install for each
   package. `--all-files` reads every platform's.
 
-**On `main`, in the next release.** These are not in 0.3.0 (the latest
-release) or on PyPI yet. Neither is `check` of NuGet (`packages.lock.json`,
-`packages.config`).
+**New in 0.4.0:**
 
 ```bash
 buckthorn guard example-pkg==1.0                   # allow, warn or block
@@ -91,6 +89,9 @@ buckthorn init --claude-hook                       # CI workflow and the Claude 
 buckthorn hook install                             # only the Claude Code hook
 buckthorn osv refresh                              # offline known-malware snapshot
 ```
+
+`check` of NuGet (`packages.lock.json`, `packages.config`) is also in this
+release (preview).
 
 See [`init`](#set-it-up-with-buckthorn-init), [`guard`](#guard-allow-warn-or-block),
 [the hook](#in-claude-code-best-effort-hook) and
@@ -108,14 +109,15 @@ Exit codes: 0 clean, 1 flagged or not_verified (`--allow-not-verified` lets
 not_verified pass), 2 a usage or input error. `guard` has its own, with 3
 for warn ([below](#guard-allow-warn-or-block)).
 
-From the next release, a lockfile, MCP config or `--allowlist` over 64 MiB,
-or one that is a FIFO, a device or a folder, is not read: that is an input
+A lockfile, MCP config or `--allowlist` over 64 MiB, or one that is a FIFO,
+a device or a folder, is not read: that is an input
 error (exit 2).
 
 ## Set it up with `buckthorn init`
 
-On `main`, in the next release: `init` is not in 0.3.0. The workflow it
-writes uses the released v0.3.0 Action.
+In 0.4.0, `init` still pins the Action and the pre-commit hook to the
+v0.3.0 commit SHA. A follow-up after the 0.4.0 tag moves those pins to
+v0.4.0 and can turn on `cache: "true"`.
 
 One command turns on the checks below for every lockfile in a repo:
 
@@ -164,7 +166,7 @@ permissions:
 
 steps:
   - uses: actions/checkout@v4
-  - uses: hedgerow-dev/buckthorn@v0.3.0
+  - uses: hedgerow-dev/buckthorn@v0.4.0
     with:
       lockfile: uv.lock
   - uses: github/codeql-action/upload-sarif@v3
@@ -178,7 +180,7 @@ steps:
   none. Set `python-version` if your project installs with another one.
 - **Pin by SHA.** Tags are shown here for reading. For a security check, pin
   each action to a commit SHA instead, as `action.yml` does for its own steps.
-- **Download cache** (from the next release). `cache: "true"` keeps
+- **Download cache.** `cache: "true"` keeps
   downloaded artifacts between runs with `actions/cache`. Only the download
   is saved: every cached file is checked against the lockfile's hash and
   scanned again on every run. The bytes that pass the hash check are the
@@ -187,10 +189,6 @@ steps:
   A cached file, or its hash folder, that is a symlink or a Windows
   junction is not used: that artifact is `not_verified`. The same goes for
   `--cache-dir` on the command line.
-- **Next release.** The Action and pre-commit examples here use v0.3.0,
-  which does not yet include NuGet `check`, `cache: "true"`, or OSV
-  snapshot lookups (`action.yml` on `main` already lists inputs for the
-  next release).
 - **All inputs**, including `allowlist` and signed receipts, are in
   [action.yml](https://github.com/hedgerow-dev/buckthorn/blob/main/action.yml).
 
@@ -212,14 +210,12 @@ the same behaviour shows up again for review.
 ```yaml
 repos:
   - repo: https://github.com/hedgerow-dev/buckthorn
-    rev: v0.3.0
+    rev: v0.4.0
     hooks:
       - id: buckthorn-check
 ```
 
 ## Guard: allow, warn or block
-
-On `main`, in the next release (not in 0.3.0).
 
 `buckthorn guard` turns the verdict into one decision, for scripts and
 hooks that have to say yes or no. It reads the same inputs as `scan` and
@@ -284,8 +280,6 @@ buckthorn guard npm:@demo/pkg@1.0.0
   them an input error, with `"too_many": true` in the JSON.
 
 ## In Claude Code (best-effort hook)
-
-On `main`, in the next release (not in 0.3.0).
 
 A PreToolUse hook. When Claude Code is about to run a plain `pip install`,
 `uv add`, `npm install`, `npx` or `claude mcp add` (the full list is below),
@@ -629,8 +623,6 @@ fetches and scans again, so each one waits for the download and the scan.
 
 ## Known-malware snapshot (optional)
 
-On `main`, in the next release (not in 0.3.0).
-
 Buckthorn reads what a package does. It cannot know that a release was
 already reported as malware. OSV publishes the OpenSSF malicious-packages
 reports (advisory ids starting with `MAL-`), so Buckthorn can keep an
@@ -694,17 +686,12 @@ buckthorn guard example-pkg==1.0
   Use pip-audit or osv-scanner for those.
 
 In CI, refresh before the check. The snapshot goes to the runner's cache
-folder, where the Action's `check` finds it. Use the same Buckthorn release
-for both.
-
-**This needs the next release.** Buckthorn 0.3.0 on PyPI has no `osv`
-command, and the v0.3.0 Action does not read a snapshot, so do not pair
-`osv refresh` with `@v0.3.0`. Once that release is out, pin both lines to
-the same version (PyPI has no `v`; the Action tag does):
+folder, where the Action's `check` finds it. Pin both lines to the same
+version (PyPI has no `v`; the Action tag does):
 
 ```yaml
-- run: pipx run --spec buckthorn==<version> buckthorn osv refresh
-- uses: hedgerow-dev/buckthorn@v<version>
+- run: pipx run --spec buckthorn==0.4.0 buckthorn osv refresh
+- uses: hedgerow-dev/buckthorn@v0.4.0
   with:
     lockfile: uv.lock
 ```
