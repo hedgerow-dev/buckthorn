@@ -8,6 +8,25 @@
   0 allow, 1 block, 2 input error, 3 warn. `--json` for scripts. A bare
   name is always a package spec, never a file of that name; pass folders as
   `./dir`.
+- New `buckthorn hook install`: a best-effort Claude Code PreToolUse hook
+  on Bash. It reads plain `pip install`, `python -m pip install`,
+  `uv pip install`, `uv add` and `uv tool install` of PyPI specs, runs
+  `guard` before the command runs, and denies on block. Anything else that
+  looks like an install is "not checked" and asked about. It fails closed:
+  a crash, a timeout or bad input denies, and the entry sets
+  `"onFailure": "block"`. Not a sandbox; the CI lockfile check is still the
+  real one. `buckthorn hook uninstall` removes it. Also not checked: extras,
+  a package named twice, another Python named in the command, any `PIP_*` or
+  `UV_*` variable off a short safe-list, a project `pip.conf` or `uv.toml`,
+  `[tool.uv]` index or source settings, and a local path named like the
+  spec. Read-only commands, `uv sync` and a plain `uv run` pass silently.
+- `guard` skips a release file whose `requires_python` excludes the running
+  Python, as pip does. `guard --resolve-unpinned` also skips yanked files.
+  Other commands pick files as before.
+- `guard` reads `name===version` as a pin.
+- `guard --resolve-unpinned` checks an unpinned spec at the newest release
+  on PyPI it allows, and says which (`resolved_from` in the JSON).
+  `guard --write-allowlist` accepts findings as `scan` and `check` do.
 - `check --help` now names `package-lock.json` and `npm-shrinkwrap.json`.
 - `scan` reads VS Code extensions (`.vsix`, from the Marketplace or Open VSX,
   preview): the code that runs when the extension activates (`main`,

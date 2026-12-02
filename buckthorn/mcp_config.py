@@ -22,7 +22,6 @@ from __future__ import annotations
 import json
 import re
 import shlex
-import sys
 import tempfile
 import urllib.parse
 from collections.abc import Callable
@@ -32,7 +31,7 @@ from pathlib import Path
 
 from packaging.markers import UndefinedComparison, UndefinedEnvironmentName, default_environment
 from packaging.requirements import InvalidRequirement, Requirement
-from packaging.specifiers import InvalidSpecifier, SpecifierSet
+from packaging.specifiers import SpecifierSet
 from packaging.utils import canonicalize_name
 from packaging.version import InvalidVersion, Version
 
@@ -836,7 +835,7 @@ def _installable(files: list) -> bool:
     for entry in files:
         if not isinstance(entry, dict) or entry.get("yanked"):
             continue
-        if not _python_allows(entry.get("requires_python")):
+        if not lock._python_allows(entry.get("requires_python")):
             continue
         filename = str(entry.get("filename") or "")
         digests = entry.get("digests") if isinstance(entry.get("digests"), dict) else {}
@@ -851,17 +850,6 @@ def _installable(files: list) -> bool:
             continue
         usable.append((filename, sha, url))
     return bool(lock._installable_here(usable))
-
-
-def _python_allows(requires: object) -> bool:
-    if not isinstance(requires, str) or not requires.strip():
-        return True
-    try:
-        spec = SpecifierSet(requires)
-    except InvalidSpecifier:
-        return True
-    version = Version(f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}")
-    return spec.contains(version, prereleases=True)
 
 
 def _requires_from_index(document: dict) -> list[str] | object:
