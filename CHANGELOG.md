@@ -13,10 +13,16 @@
   overrides it. `--osv`, `--no-osv` and `BUCKTHORN_OSV` turn it on or off.
   `buckthorn osv status` says how old it is. JSON from `guard` and `check`
   gains an `osv` object. Not a vulnerability scanner: CVEs are dropped.
-  Once in use, a missing or unreadable snapshot fails closed: every target
-  is `not_verified`, nothing is downloaded. Each name a pin goes by is
-  looked up, including the one in the file name or tarball URL, and a
-  lockfile whose file name disagrees with its pin is not downloaded.
+  Once in use, a snapshot that is missing, unreadable, or without an
+  ecosystem the run needs stops the run with exit 2 before anything is
+  downloaded; `--allow-not-verified` and warn mode do not soften it. Each
+  name a pin goes by is looked up, including the one in the file name or
+  tarball URL (every valid reading of an sdist name), and a lockfile whose
+  file name disagrees with its pin is not downloaded. A bundled npm package
+  is looked up by the `package.json` it ships with.
+- `check` and `guard`: an sdist whose `PKG-INFO` is not the pin's release,
+  and a bundled npm package whose `package.json` is not its lockfile entry,
+  are now `not_verified`.
 - `check` and `guard`: a `uv.lock` or `poetry.lock` file whose name is not
   the pin's release (another package, or no version) is now `not_verified`
   and not downloaded, with or without the snapshot.

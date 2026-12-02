@@ -98,6 +98,8 @@ def run(
     InputError for input that names nothing (no targets, a missing file, an
     unknown lockfile) or an unknown mode. verbose prints each download to stderr.
     osv_state is the known-malware snapshot for this run; None is disabled.
+    osv.SnapshotError, before anything is read or fetched, when it is in use but
+    cannot be consulted for these targets.
     """
     if not targets:
         raise InputError("nothing to guard: give a file, folder or name==version")
@@ -105,13 +107,11 @@ def run(
         raise InputError(f"mode {mode!r}: must be one of {', '.join(MODES)}")
     started = time.monotonic()
     osv_state = osv_state or osv.State("disabled")
+    osv_state.require({e for target in targets for e in _ecosystems(target)})
     known_malware = _known_malware(osv_state, allowlist or [])
     entries: list[tuple[str, str, str, str, Result]] = []  # (input, source, name, version, -)
     for target in targets:
-        if osv_state.not_consulted:  # fail closed: nothing is read or fetched
-            entries.append(_not_consulted(target, osv_state))
-        else:
-            entries.extend(_read(target, cache_dir, verbose, known_malware))
+        entries.extend(_read(target, cache_dir, verbose, known_malware))
     _apply_allowlist([result for *_, result in entries], allowlist or [])
     packages = []
     for given, source, name, release, result in entries:
@@ -197,18 +197,14 @@ def _read(
     return [(target, source, *_package_of(r), r) for r in results]
 
 
-def _not_consulted(target: str, state: osv.State) -> tuple[str, str, str, str, Result]:
-    """A target left unread, not_verified, because the OSV snapshot in use could not be read."""
-    path = Path(target)
+def _ecosystems(target: str) -> set[str]:
+    """The OSV ecosystems a target is looked up in, decided as _read decides what it is."""
     if not is_local(target):
-        source = "pypi"
-    elif path.is_dir() or path.name.lower().endswith(SCAN_SUFFIXES):
-        source = "file"
-    elif path.is_file():
-        source = "lockfile"
-    else:
-        raise InputError(f"{target}: no such file or folder")
-    return target, source, "", "", lock._gap(target, "", state.message or "")
+        return {"pypi"}
+    path = Path(target)
+    if path.is_dir() or path.name.lower().endswith(SCAN_SUFFIXES):
+        return set()
+    return lock.ecosystems(path)
 
 
 def _release(

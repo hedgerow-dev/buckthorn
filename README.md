@@ -206,10 +206,14 @@ buckthorn guard example-pkg==1.0
 - **Opt-in:** running `refresh` turns it on. `--osv` or `BUCKTHORN_OSV=1`
   asks for it, `--no-osv` or `BUCKTHORN_OSV=0` turns it off.
 - **Fails closed.** Once it is in use (asked for, or a snapshot file is
-  there), a snapshot that is missing, damaged, a symlink, or does not match
-  its hash is not consulted, and nothing is downloaded: every target is
-  `not_verified`, saying why. That blocks by default, and is a warning with
-  `--allow-not-verified`. Run `buckthorn osv refresh`, or pass `--no-osv`.
+  there), a snapshot that is missing, damaged, a symlink, does not match its
+  hash, or has no data for an ecosystem the run needs (npm for a
+  `package-lock.json`) stops the whole run before anything is downloaded:
+  exit 2, `OSV snapshot not consulted: <why>`. Neither `--allow-not-verified`
+  nor warn mode changes that, and local wheels, NuGet files and MCP configs
+  in the same run are not read either. JSON output (`guard --json`,
+  `check --format json`) is `{"error": ..., "osv": {...}}`. Run
+  `buckthorn osv refresh`, or pass `--no-osv`.
 - **A hit blocks,** in warn mode too: it is a reported fact, not a
   heuristic. The package is not downloaded. Rule `BKT-OSV-001`. Only an
   allowlist entry with that rule, the package and its `version` overrides
@@ -220,11 +224,16 @@ buckthorn guard example-pkg==1.0
   `requirements.txt`, `uv.lock`, `poetry.lock`, `package-lock.json` and
   `npm-shrinkwrap.json`, bundled npm packages included. Each name a pin
   goes by is looked up: the lockfile's, and the one in the file name or
-  tarball URL it would download. When those two disagree, the file is not
-  downloaded (`not_verified`). Not NuGet or MCP configs yet.
+  tarball URL it would download. An sdist name like `demo-lib-2-1.tar.gz`
+  can be read more than one way, so each reading with a valid version is
+  looked up, and its `PKG-INFO` must name the pin's release. A bundled npm
+  package is looked up by the `package.json` in its parent's tarball. When
+  any of those disagree with the lockfile, the file is not trusted
+  (`not_verified`). Not NuGet or MCP configs yet.
 - **Stale:** older than 7 days (`BUCKTHORN_OSV_STALE_DAYS`) still counts,
   with a notice to refresh (on stderr for `guard`, so it stays silent on
-  allow). JSON output has an `osv` object with `status`
+  allow; not printed with `--json`, where it is in `osv.message`). JSON
+  output has an `osv` object with `status`
   (`ok`, `stale`, `missing`, `unreadable` or `disabled`), `created`,
   `age_days` and `message`.
 - **Air-gapped:** `buckthorn osv refresh --from-file pypi=all.zip` builds it

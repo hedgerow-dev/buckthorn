@@ -190,19 +190,16 @@ def main(argv: list[str] | None = None) -> int:
     try:
         allow = _load_allowlist(args.allowlist) if args.allowlist else []
         if args.command == "check":
-            args.osv_state = _osv_state(args.osv)
-            known_malware = _known_malware(args.osv_state, allow)
-            results = [
-                result
-                for path in args.lockfile
-                for result in (
-                    [_not_consulted(path, args.osv_state)]
-                    if args.osv_state.not_consulted
-                    else _check_lockfile(
+            with _osv_state(args.osv) as args.osv_state:
+                args.osv_state.require({e for path in args.lockfile for e in lock.ecosystems(path)})
+                known_malware = _known_malware(args.osv_state, allow)
+                results = [
+                    result
+                    for path in args.lockfile
+                    for result in _check_lockfile(
                         path, args.cache_dir, args.all_files, known_malware=known_malware
                     )
-                )
-            ]
+                ]
         elif args.command == "diff":
             results = [_diff(args.old, args.new, args.cache_dir)]
         elif args.command == "env":
@@ -212,7 +209,11 @@ def main(argv: list[str] | None = None) -> int:
         else:
             results = [scan_file(path) for path in artifacts(args.target)]
     except (InputError, osv.SnapshotError) as exc:
-        print(f"buckthorn: {exc}", file=sys.stderr)
+        print(_printable(f"buckthorn: {exc}"), file=sys.stderr)
+        osv_state = getattr(args, "osv_state", None)
+        if isinstance(exc, osv.SnapshotError) and osv_state and args.format == "json":
+            error = {"schema_version": 1, "tool": "buckthorn", "version": version("buckthorn")}
+            print(json.dumps(error | {"error": str(exc), "osv": osv_state.to_json()}, indent=2))
         return 2
     if args.receipt:
         try:
@@ -252,25 +253,33 @@ def main(argv: list[str] | None = None) -> int:
 def _guard(args: argparse.Namespace) -> int:
     from buckthorn import guard  # guard builds on this module's readers
 
+    as_json = args.json or args.format == "json"
+    osv_state = None
     try:
-        report = guard.run(
-            args.target,
-            mode=guard.resolve_mode(args.mode),
-            allow_not_verified=args.allow_not_verified,
-            allowlist=_load_allowlist(args.allowlist) if args.allowlist else [],
-            cache_dir=args.cache_dir,
-            verbose=args.verbose,
-            osv_state=_osv_state(args.osv),
-        )
-    # An unreadable file, a bad --cache-dir, an OSV snapshot that fails mid-query.
+        mode = guard.resolve_mode(args.mode)
+        allowlist = _load_allowlist(args.allowlist) if args.allowlist else []
+        osv_state = _osv_state(args.osv)
+        with osv_state:
+            report = guard.run(
+                args.target,
+                mode=mode,
+                allow_not_verified=args.allow_not_verified,
+                allowlist=allowlist,
+                cache_dir=args.cache_dir,
+                verbose=args.verbose,
+                osv_state=osv_state,
+            )
+    # An unreadable file, a bad --cache-dir, an OSV snapshot in use that cannot be
+    # consulted or that fails mid-query.
     except (InputError, OSError, ValueError, osv.SnapshotError) as exc:
-        print(f"buckthorn: {exc}", file=sys.stderr)
-        if args.json or args.format == "json":
-            print(json.dumps({"schema_version": guard.SCHEMA_VERSION, "error": str(exc)}))
+        print(_printable(f"buckthorn: {exc}"), file=sys.stderr)
+        if as_json:
+            error = {"schema_version": guard.SCHEMA_VERSION, "error": str(exc)}
+            print(json.dumps(error | ({"osv": osv_state.to_json()} if osv_state else {})))
         return 2
-    if report["osv"]["message"]:  # on stderr: stdout stays empty on allow
+    if report["osv"]["message"] and not as_json:  # on stderr: stdout stays empty on allow
         print(_printable(f"buckthorn: {report['osv']['message']}"), file=sys.stderr)
-    if args.json or args.format == "json":
+    if as_json:
         print(json.dumps(report, indent=2))
     else:
         for line in guard.text_lines(report, args.verbose):
@@ -283,13 +292,6 @@ def _osv_state(flag: bool | None) -> osv.State:
         return osv.consult(flag)
     except ValueError as exc:  # a bad BUCKTHORN_OSV or BUCKTHORN_OSV_STALE_DAYS
         raise InputError(str(exc)) from exc
-
-
-def _not_consulted(path: Path, state: osv.State) -> Result:
-    """A lockfile left unread because the OSV snapshot in use could not be read."""
-    if not path.is_file():
-        raise InputError(f"{path}: no such file")
-    return lock._gap(str(path), "", state.message or "")
 
 
 def _known_malware(state: osv.State, allow: list[dict[str, str]]) -> lock.KnownMalware:
@@ -344,7 +346,7 @@ def _osv(args: argparse.Namespace) -> int:
     try:
         meta = osv.refresh(directory, ecosystems, from_files)
     except (osv.SnapshotError, OSError) as exc:
-        print(f"buckthorn: {exc}", file=sys.stderr)
+        print(_printable(f"buckthorn: {exc}"), file=sys.stderr)
         return 2
     print(f"OSV snapshot written to {_printable(str(directory / osv.DB_NAME))}")
     for ecosystem, info in sorted(meta["ecosystems"].items()):

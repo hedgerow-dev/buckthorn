@@ -661,11 +661,11 @@ def test_an_unreadable_snapshot_says_why(tmp_path, capsys):
     data = bytearray(db.read_bytes())
     data[-1] ^= 1
     db.write_bytes(bytes(data))
-    assert main(["guard", "--json", "example-pkg==1.0"]) == 1
+    assert main(["guard", "--json", "example-pkg==1.0"]) == 2
     report = _json(capsys)
     assert report["osv"]["status"] == "unreadable"
-    assert "sha256" in report["osv"]["message"]
-    assert main(["guard", "example-pkg==1.0"]) == 1
+    assert "sha256" in report["osv"]["message"] and "sha256" in report["error"]
+    assert main(["guard", "example-pkg==1.0"]) == 2
     assert capsys.readouterr().err.startswith("buckthorn: OSV snapshot not consulted:")
 
 
@@ -1027,18 +1027,21 @@ def test_asked_for_but_missing_fails_closed(tmp_path, make_wheel, monkeypatch, c
     if not how:
         monkeypatch.setenv(osv.ENABLE_ENV, "1")
     fetched = _clean_wheel(make_wheel, monkeypatch)
-    assert main(["guard", *how, "--json", "example-pkg==1.0"]) == 1
-    report = _json(capsys)
-    assert report["osv"]["status"] == "missing"
-    (package,) = report["packages"]
-    assert package["verdict"] == "not_verified"
-    assert "OSV snapshot not consulted" in package["reason"]
-    assert "buckthorn osv refresh" in package["reason"] and "--no-osv" in package["reason"]
-    assert main(["guard", *how, "--allow-not-verified", "example-pkg==1.0"]) == 3
+    # An error for the whole run: neither --allow-not-verified nor warn mode softens it.
+    for extra in ([], ["--allow-not-verified"], ["--mode", "warn"]):
+        assert main(["guard", *how, *extra, "--json", "example-pkg==1.0"]) == 2
+        report = _json(capsys)
+        assert report["osv"]["status"] == "missing"
+        assert report["error"].startswith("OSV snapshot not consulted:")
+        assert "buckthorn osv refresh" in report["error"] and "--no-osv" in report["error"]
     sha = hashlib.sha256((tmp_path / WHEEL).read_bytes()).hexdigest()
     requirements = _requirements(tmp_path, f"example-pkg==1.0 --hash=sha256:{sha}")
-    assert main(["check", *how, str(requirements)]) == 1
-    assert "OSV snapshot not consulted" in capsys.readouterr().out
+    for extra in ([], ["--allow-not-verified"]):
+        assert main(["check", *how, *extra, str(requirements)]) == 2
+        assert "OSV snapshot not consulted" in capsys.readouterr().err
+    assert main(["check", *how, "--allow-not-verified", "-f", "json", str(requirements)]) == 2
+    report = _json(capsys)
+    assert report["osv"]["status"] == "missing" and "not consulted" in report["error"]
     assert fetched == []
     # Turned off, it is as before: fetched, scanned, allowed.
     assert main(["guard", "--no-osv", "example-pkg==1.0"]) == 0
@@ -1060,12 +1063,12 @@ def test_an_unreadable_snapshot_fails_closed(tmp_path, make_wheel, monkeypatch, 
     else:
         meta.write_text('{"schema_version": 99}')
     fetched = _clean_wheel(make_wheel, monkeypatch)
-    assert main(["guard", "--json", "example-pkg==1.0"]) == 1
+    assert main(["guard", "--json", "--allow-not-verified", "example-pkg==1.0"]) == 2
     report = _json(capsys)
     assert report["osv"]["status"] == "unreadable"
-    (package,) = report["packages"]
-    assert package["verdict"] == "not_verified"
-    assert package["reason"].startswith("not fully read (BKT-LOCK-002): OSV snapshot not consulted")
+    assert report["error"].startswith("OSV snapshot not consulted")
+    # A local wheel in the run is no way round it: the whole run is the error.
+    assert main(["guard", "--mode", "warn", str(tmp_path / WHEEL)]) == 2
     assert fetched == []
     assert main(["guard", "--no-osv", "example-pkg==1.0"]) == 0
 
@@ -1076,7 +1079,7 @@ def test_an_unreadable_snapshot_folder_fails_closed(tmp_path, capsys):
     directory = malware_pypi(tmp_path)
     directory.chmod(0)
     try:
-        assert main(["check", "--format", "json", str(_requirements(tmp_path))]) == 1
+        assert main(["check", "--format", "json", str(_requirements(tmp_path))]) == 2
         assert _json(capsys)["osv"]["status"] == "unreadable"
     finally:
         directory.chmod(0o700)
@@ -1174,17 +1177,23 @@ def test_a_zip_with_nothing_kept_fails_the_refresh(tmp_path):
     assert (snapshot_dir() / osv.DB_NAME).read_bytes() == before
 
 
-def test_an_ecosystem_the_snapshot_lacks_is_not_fetched_as_if_looked_up(
+def test_an_ecosystem_the_snapshot_lacks_is_an_error_before_anything_is_fetched(
     tmp_path, no_network, capsys
 ):
     malware_pypi(tmp_path)  # PyPI only
     url = f"{REGISTRY}/demo-lib/-/demo-lib-1.0.0.tgz"
     entry = {"version": "1.0.0", "resolved": url, "integrity": _integrity(b"x")}
     lockfile = _package_lock(tmp_path, {"node_modules/demo-lib": entry})
-    assert main(["guard", "--json", str(lockfile)]) == 1
-    (package,) = _json(capsys)["packages"]
-    assert package["verdict"] == "not_verified" and "no npm advisories" in package["reason"]
+    assert main(["guard", "--json", "--allow-not-verified", str(lockfile)]) == 2
+    report = _json(capsys)
+    assert "no npm advisories" in report["error"] and report["osv"]["status"] == "ok"
+    # A PyPI lockfile first in the run is not fetched either.
+    requirements = _requirements(tmp_path)
+    assert main(["check", "--allow-not-verified", str(requirements), str(lockfile)]) == 2
+    assert "no npm advisories" in capsys.readouterr().err
     assert no_network["fetch"] == []
+    with pytest.raises(osv.SnapshotError, match="no npm advisories"):
+        osv.Snapshot(snapshot_dir()).lookup("npm", "demo-lib", "1.0.0")
 
 
 def test_ecosystem_case_duplicates_and_odd_ranges(tmp_path):
@@ -1383,7 +1392,7 @@ def test_sarif_notice_is_escaped(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv(osv.DIR_ENV, str(tmp_path / "osv\x1b[2J"))
     directory = malware_pypi(tmp_path)
     (directory / osv.DB_NAME).write_bytes(b"tampered")
-    assert main(["check", "--format", "sarif", str(_requirements(tmp_path))]) == 1
+    assert main(["check", "--format", "sarif", str(_requirements(tmp_path))]) == 2
     err = capsys.readouterr().err
     assert "OSV snapshot" in err and "\x1b" not in err
 
@@ -1406,3 +1415,325 @@ def test_guard_looks_up_every_exact_pin(tmp_path, no_network, spec):
     malware_pypi(tmp_path)
     assert main(["guard", "--mode", "warn", spec]) == 1
     assert no_network["fetch"] == []
+
+
+# Second review: the snapshot in use that cannot be consulted is an error, never a verdict.
+
+
+def test_check_with_allow_not_verified_never_exits_0_on_an_unconsulted_snapshot(tmp_path, capsys):
+    """The run that used to exit 0 with nothing read: --allow-not-verified, no snapshot."""
+    requirements = _requirements(tmp_path)
+    assert main(["check", "--osv", "--allow-not-verified", str(requirements)]) == 2
+    err = capsys.readouterr().err
+    assert err.startswith("buckthorn: OSV snapshot not consulted: there is none in")
+
+
+def test_guard_on_a_missing_local_file_with_no_snapshot_is_an_error(tmp_path):
+    assert main(["guard", "--osv", str(tmp_path / "missing.whl")]) == 2
+
+
+# Second review: an sdist name that splits more than one way.
+
+
+def _uv_sdist(name: str, version: str, filename: str, sha: str) -> str:
+    return (
+        f'[[package]]\nname = "{name}"\nversion = "{version}"\n'
+        + UV_SOURCE
+        + "sdist = { url = "
+        + json.dumps(f"{FILES}/{filename}")
+        + ", hash = "
+        + json.dumps(f"sha256:{sha}")
+        + " }\n"
+    )
+
+
+def _served_sdist(make_sdist, monkeypatch, filename: str) -> tuple[str, list[str]]:
+    sdist = make_sdist({"demo/__init__.py": "x = 1\n"}, filename)
+    fetched = serve(monkeypatch, {f"{FILES}/{filename}": sdist.read_bytes()})
+    return hashlib.sha256(sdist.read_bytes()).hexdigest(), fetched
+
+
+def test_an_sdist_is_looked_up_under_every_name_its_file_can_be_read_as(
+    tmp_path, make_sdist, monkeypatch, capsys
+):
+    # demo-lib-2-1.tar.gz is demo-lib-2 1, and also demo-lib 2-1 (that is, 2.post1).
+    build(tmp_path, pypi={"MAL-2026-5.json": advisory("MAL-2026-5", "PyPI", "demo-lib-2", ["1"])})
+    sha, fetched = _served_sdist(make_sdist, monkeypatch, "demo-lib-2-1.tar.gz")
+    uv = tmp_path / "uv.lock"
+    uv.write_text(_uv_sdist("demo-lib", "2.post1", "demo-lib-2-1.tar.gz", sha))
+    assert main(["guard", "--json", str(uv)]) == 1
+    assert ("demo-lib-2==1", "MAL-2026-5") in _osv_rules(_json(capsys))
+    assert fetched == []
+
+
+def test_an_sdist_whose_pkg_info_is_not_the_pin_is_a_gap(make_sdist, monkeypatch, tmp_path):
+    sha, fetched = _served_sdist(make_sdist, monkeypatch, "demo-lib-2-1.tar.gz")
+    uv = tmp_path / "uv.lock"
+    uv.write_text(_uv_sdist("demo-lib", "2.post1", "demo-lib-2-1.tar.gz", sha))
+    (result,) = lock.check(uv)
+    assert fetched and result.verdict == "not_verified"
+    assert any(
+        f.rule_id == "BKT-LOCK-002" and "PKG-INFO says demo-lib-2 1" in f.message
+        for f in result.findings
+    )
+    # Its own name and version, as PKG-INFO says them: clean.
+    uv.write_text(_uv_sdist("demo-lib-2", "1", "demo-lib-2-1.tar.gz", sha))
+    (result,) = lock.check(uv)
+    assert result.verdict == "clean"
+
+
+def test_a_file_of_another_release_is_looked_up_under_every_valid_split(
+    tmp_path, make_sdist, monkeypatch, capsys
+):
+    # demo-bad-1.0-1.tar.gz: rpartition reads demo-bad-1.0 1; it is also demo-bad 1.0-1.
+    build(tmp_path, pypi={"MAL-2026-6.json": advisory("MAL-2026-6", "PyPI", "demo-bad", ["1.0-1"])})
+    sha, fetched = _served_sdist(make_sdist, monkeypatch, "demo-bad-1.0-1.tar.gz")
+    uv = tmp_path / "uv.lock"
+    uv.write_text(_uv_sdist("example-pkg", "1.0", "demo-bad-1.0-1.tar.gz", sha))
+    assert main(["guard", "--json", "--mode", "warn", str(uv)]) == 1  # a block, not a warning
+    assert ("demo-bad==1.0-1", "MAL-2026-6") in _osv_rules(_json(capsys))
+    assert fetched == []
+
+
+# Second review: a bundled npm package is named by the package.json it ships.
+
+
+def _bundling_lock(tmp_path, monkeypatch, bundled_json: str, entry: dict) -> Path:
+    parent = _tgz("parent-pkg", "1.0.0", {"node_modules/demo-lib/package.json": bundled_json})
+    url = f"{REGISTRY}/parent-pkg/-/parent-pkg-1.0.0.tgz"
+    serve(monkeypatch, {url: parent})
+    return _package_lock(
+        tmp_path,
+        {
+            "node_modules/parent-pkg": {
+                "version": "1.0.0",
+                "resolved": url,
+                "integrity": _integrity(parent),
+            },
+            "node_modules/parent-pkg/node_modules/demo-lib": entry,
+        },
+    )
+
+
+@pytest.mark.parametrize("entry", [{}, {"version": "9.9.9"}], ids=["no-version", "spoofed"])
+def test_a_bundled_package_is_looked_up_by_its_own_package_json(
+    tmp_path, monkeypatch, capsys, entry
+):
+    build(tmp_path, npm={"MAL-2026-2.json": advisory("MAL-2026-2", "npm", "demo-lib", ["1.0.0"])})
+    shipped = json.dumps({"name": "demo-lib", "version": "1.0.0"})
+    lockfile = _bundling_lock(tmp_path, monkeypatch, shipped, entry)
+    assert main(["guard", "--json", str(lockfile)]) == 1
+    assert ("demo-lib-1.0.0.tgz", "MAL-2026-2") in _osv_rules(_json(capsys))
+
+
+@pytest.mark.parametrize(
+    "shipped",
+    ["{}", "not json", json.dumps({"name": "demo-lib", "version": "2.0.0"})],
+    ids=["no-name", "unreadable", "another-version"],
+)
+def test_a_bundled_package_json_that_is_not_the_lock_entry_is_a_gap(
+    tmp_path, monkeypatch, capsys, shipped
+):
+    lockfile = _bundling_lock(tmp_path, monkeypatch, shipped, {"version": "1.0.0"})
+    assert main(["guard", "--json", str(lockfile)]) == 1
+    report = _json(capsys)
+    (gap,) = [p for p in report["packages"] if p["verdict"] == "not_verified"]
+    assert "bundled package.json" in gap["reason"]
+    for version in ("1.0.0", "v1.0.0"):  # npm writes v1.0.0 into the lockfile as 1.0.0
+        honest = json.dumps({"name": "demo-lib", "version": version})
+        lockfile = _bundling_lock(tmp_path, monkeypatch, honest, {"version": "1.0.0"})
+        assert main(["guard", str(lockfile)]) == 0
+
+
+# Second review: JSON output stays alone on its streams; the snapshot is read safely.
+
+
+def test_guard_json_says_nothing_on_stderr_when_it_allows(
+    tmp_path, make_wheel, monkeypatch, capsys
+):
+    malware_pypi(tmp_path)
+    monkeypatch.setenv(osv.STALE_ENV, "0")
+    wheel = make_wheel({"demo_lib/__init__.py": "x = 1\n"}, "demo_lib-2.0-py3-none-any.whl")
+    fake_pypi(monkeypatch, wheel, "demo-lib", "2.0")
+    assert main(["guard", "--json", "demo-lib==2.0"]) == 0
+    captured = capsys.readouterr()
+    assert captured.err == "" and json.loads(captured.out)["osv"]["status"] == "stale"
+
+
+class _Recording:
+    """A connection that records the calls made on it, in order."""
+
+    def __init__(self, db, calls: list, drop: str = ""):
+        self._db, self._calls, self._drop = db, calls, drop
+
+    def __getattr__(self, name):
+        if name == self._drop:
+            raise AttributeError(name)
+        attr = getattr(self._db, name)
+        if not callable(attr):
+            return attr
+
+        def call(*args, **kwargs):
+            self._calls.append((name, args[0] if args and isinstance(args[0], str) else ""))
+            return attr(*args, **kwargs)
+
+        return call
+
+
+def _recorded_connect(monkeypatch, calls: list, drop: str = "") -> None:
+    real = sqlite3.connect
+
+    def connect(*args, **kwargs):
+        return _Recording(real(*args, **kwargs), calls, drop)
+
+    monkeypatch.setattr(osv.sqlite3, "connect", connect)
+
+
+def test_the_snapshot_is_locked_down_before_it_is_deserialized(tmp_path, monkeypatch):
+    malware_pypi(tmp_path)
+    calls: list = []
+    _recorded_connect(monkeypatch, calls)
+    osv.Snapshot(snapshot_dir()).close()
+    loaded = [name for name, _ in calls].index("deserialize")
+    assert ("set_progress_handler", "") in calls[:loaded]
+    for pragma in ("trusted_schema = OFF", "query_only = ON", "cell_size_check = ON"):
+        assert ("execute", f"PRAGMA {pragma}") in calls[:loaded]
+
+
+def test_a_python_whose_sqlite_cannot_deserialize_is_unreadable_not_a_crash(tmp_path, monkeypatch):
+    malware_pypi(tmp_path)
+    _recorded_connect(monkeypatch, [], drop="deserialize")
+    state = osv.consult(None)
+    assert state.status == "unreadable" and "deserialize" in str(state.message)
+
+
+def test_a_lookup_is_stopped_after_seconds_not_a_minute(tmp_path, monkeypatch):
+    snapshot = osv.Snapshot(malware_pypi(tmp_path))
+    snapshot.lookup("pypi", "example-pkg", "1.0")
+    assert snapshot._deadline <= time.monotonic() + 5
+    monkeypatch.setattr(osv, "QUERY_SECONDS", 0.01)
+    endless = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) SELECT max(x) FROM c"
+    with pytest.raises(sqlite3.OperationalError, match="interrupted"):
+        snapshot._query(endless).fetchall()  # _too_long stops it
+    snapshot.close()
+
+
+def test_copying_rows_has_a_total_time_and_a_row_cap(tmp_path, monkeypatch):
+    entries = {
+        f"MAL-2026-{n}.json": advisory(f"MAL-2026-{n}", "PyPI", f"demo-{n}", ["1.0"])
+        for n in (1, 2, 3)
+    }
+    snapshot = osv.Snapshot(build(tmp_path, pypi=entries))
+    monkeypatch.setattr(osv, "ROWS_SECONDS", 0.05)
+    rows = snapshot.rows("pypi")
+    next(rows)
+    time.sleep(0.1)  # each row used to reset the clock, so this never stopped
+    with pytest.raises(osv.SnapshotError, match="longer than"):
+        next(rows)
+    monkeypatch.setattr(osv, "ROWS_SECONDS", 60)
+    monkeypatch.setattr(osv, "MAX_ENTRIES", 2)
+    with pytest.raises(osv.SnapshotError, match="more than 2"):
+        list(snapshot.rows("pypi"))
+    snapshot.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="symlinks need privileges on Windows")
+def test_consult_retries_only_what_a_refresh_in_progress_explains(tmp_path, monkeypatch):
+    directory = malware_pypi(tmp_path)
+    opened: list[int] = []
+    real = osv.Snapshot.__init__
+
+    def counted(self, directory):
+        opened.append(1)
+        real(self, directory)
+
+    monkeypatch.setattr(osv.Snapshot, "__init__", counted)
+    db = directory / osv.DB_NAME
+    data = bytearray(db.read_bytes())
+    data[-1] ^= 1
+    db.write_bytes(bytes(data))  # a hash mismatch: a refresh may be between its renames
+    assert osv.consult(None).status == "unreadable" and len(opened) == 2
+    opened.clear()
+    moved = tmp_path / "moved.sqlite"
+    db.rename(moved)
+    db.symlink_to(moved)  # a symlink is never a refresh in progress
+    assert osv.consult(None).status == "unreadable" and len(opened) == 1
+
+
+@pytest.mark.parametrize("command", ["check", "guard"])
+def test_the_snapshot_is_closed_when_the_run_ends(tmp_path, monkeypatch, command):
+    malware_pypi(tmp_path)
+    states: list[osv.State] = []
+    real = osv.consult
+
+    def kept(*args, **kwargs):
+        states.append(real(*args, **kwargs))
+        return states[-1]
+
+    monkeypatch.setattr(osv, "consult", kept)
+    target = str(_requirements(tmp_path)) if command == "check" else "example-pkg==1.0"
+    assert main([command, target]) == 1
+    (state,) = states
+    assert state.snapshot is not None
+    with pytest.raises(sqlite3.ProgrammingError):
+        state.snapshot._db.execute("SELECT 1")
+
+
+# Second review: the refresh lock, stderr, and the entry-size checks.
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="no FIFOs on Windows")
+def test_a_fifo_in_place_of_the_refresh_lock_is_refused(tmp_path):
+    zipped = make_zip(tmp_path / "all.zip", _good_and({}))
+    os.mkfifo(snapshot_dir() / osv.LOCK_NAME)
+    with pytest.raises(osv.SnapshotError, match="not a regular file"):
+        osv.refresh(snapshot_dir(), [], {"pypi": zipped})
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="symlinks need privileges on Windows")
+def test_a_symlinked_refresh_lock_is_refused_without_o_nofollow(tmp_path, monkeypatch):
+    zipped = make_zip(tmp_path / "all.zip", _good_and({}))
+    target = tmp_path / "elsewhere.lock"
+    target.write_text("")
+    (snapshot_dir() / osv.LOCK_NAME).symlink_to(target)
+    monkeypatch.delattr(os, "O_NOFOLLOW")  # as on Windows
+    with pytest.raises(osv.SnapshotError, match="symlink"):
+        osv.refresh(snapshot_dir(), [], {"pypi": zipped})
+
+
+def test_error_lines_on_stderr_are_escaped(tmp_path, capsys):
+    assert main(["check", str(tmp_path / "x\x1b[2J.txt")]) == 2
+    assert main(["guard", str(tmp_path / "x\x1b[2J.whl")]) == 2
+    bad = tmp_path / "all\x1b[2J.zip"
+    bad.write_bytes(b"not a zip")
+    assert main(["osv", "refresh", "--from-file", f"pypi={bad}"]) == 2
+    err = capsys.readouterr().err
+    assert err.count("buckthorn:") == 3 and "\x1b" not in err
+
+
+def test_an_entry_larger_than_its_zip_header_says_is_never_kept(tmp_path, monkeypatch):
+    monkeypatch.setattr(osv, "MAX_ENTRY_BYTES", 200)
+    big = advisory("MAL-2026-2", "PyPI", "demo-lib", ["1.0"], details="x" * 500)
+    path = make_zip(tmp_path / "all.zip", _good_and({"MAL-2026-2.json": big}))
+    data = bytearray(path.read_bytes())
+    _, central = _member_offsets(bytes(data), "MAL-2026-2.json")
+    data[central + 24 : central + 28] = (100).to_bytes(4, "little")  # under the cap: a lie
+    path.write_bytes(bytes(data))
+    osv.build({"pypi": (path, "file", None)}, snapshot_dir())
+    snapshot = osv.Snapshot(snapshot_dir())
+    info = snapshot.ecosystems["pypi"]
+    # zipfile stops at the size it was told, so the lie fails its CRC: counted, not kept.
+    assert info["malformed"] + info["oversized"] == 1
+    assert snapshot.lookup("pypi", "demo-lib", "1.0") == []
+    snapshot.close()
+    # A reader that does hand back more than it was told is caught by the size check.
+    real_open = zipfile.ZipFile.open
+
+    def generous(self, name, *args, **kwargs):
+        if getattr(name, "filename", name) == "MAL-2026-2.json":
+            return io.BytesIO(json.dumps(big).encode())
+        return real_open(self, name, *args, **kwargs)
+
+    monkeypatch.setattr(zipfile.ZipFile, "open", generous)
+    osv.build({"pypi": (path, "file", None)}, snapshot_dir())
+    assert osv.Snapshot(snapshot_dir()).ecosystems["pypi"]["oversized"] == 1

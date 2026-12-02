@@ -63,7 +63,8 @@ MAX_UNCOMPRESSED_BYTES = 8 << 30  # read from one zip, all entries together
 MAX_DOWNLOAD_SECONDS = 1800  # one all.zip, start to end
 MAX_META_BYTES = 1 << 20
 MAX_DB_BYTES = 1 << 30  # read into memory to be checked and queried
-QUERY_SECONDS = 60  # one query of the snapshot, then it is stopped
+QUERY_SECONDS = 5  # one indexed query of the snapshot, then it is stopped
+ROWS_SECONDS = 600  # copying one ecosystem's rows into a new snapshot, start to end
 LOCK_NAME = ".osv-refresh.lock"
 # The whole schema. An opened snapshot must have exactly this: tables, not views, no triggers.
 META_SQL = "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
@@ -97,6 +98,11 @@ Opener = Callable[[urllib.request.Request], Any]  # returns a response, as urlop
 
 class SnapshotError(Exception):
     """The snapshot cannot be built, written, read or queried."""
+
+
+class _Changing(SnapshotError):
+    """What a refresh between its two renames looks like: one file gone, or a hash
+    or size that does not match. The only error worth one more try."""
 
 
 def url_for(ecosystem: str) -> str:
@@ -555,11 +561,17 @@ def _refresh_lock(directory: Path) -> Generator[None]:
     their renames or carry over each other's data. The file is left in place."""
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     path = directory / LOCK_NAME
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    if not nofollow and path.is_symlink():  # Windows has no O_NOFOLLOW: check first
+        raise SnapshotError(f"{path} is a symlink")
+    flags = os.O_RDWR | os.O_CREAT | nofollow | getattr(os, "O_NONBLOCK", 0)
     try:
-        fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        fd = os.open(path, flags, 0o600)
     except OSError as exc:
         raise SnapshotError(f"{path}: {exc}") from exc
     try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise SnapshotError(f"{path} is not a regular file")
         try:
             if sys.platform == "win32":
                 import msvcrt
@@ -593,7 +605,7 @@ class Snapshot:
             raise FileNotFoundError(directory)
         for path, mode in modes.items():
             if mode is None:
-                raise SnapshotError(f"{path} is missing")
+                raise _Changing(f"{path} is missing")
             if stat.S_ISLNK(mode):
                 raise SnapshotError(f"{path} is a symlink")
         try:
@@ -617,14 +629,21 @@ class Snapshot:
         # Read once: the bytes hashed are the bytes queried.
         data = _read_regular(db_path, MAX_DB_BYTES)
         if len(data) != size or hashlib.sha256(data).hexdigest() != sha256:
-            raise SnapshotError(f"{db_path} does not match its sha256 in {META_NAME}")
+            raise _Changing(f"{db_path} does not match its sha256 in {META_NAME}")
         self._deadline = 0.0
         self._db = sqlite3.connect(":memory:")
         try:
-            self._db.deserialize(data)
+            # Locked down before any of it is loaded. These hold across deserialize.
             self._db.execute("PRAGMA trusted_schema = OFF")
             self._db.execute("PRAGMA query_only = ON")
+            self._db.execute("PRAGMA cell_size_check = ON")
             self._db.set_progress_handler(self._too_long, 10_000)
+            try:
+                self._db.deserialize(data)
+            except AttributeError:
+                raise SnapshotError("this Python's sqlite3 cannot deserialize a database") from None
+            except (OverflowError, ValueError) as exc:
+                raise SnapshotError(f"{db_path}: {exc}") from exc
             schema = set(self._query("SELECT type, name, sql FROM sqlite_master").fetchall())
             if schema != _SCHEMA:
                 raise SnapshotError(f"{db_path}: not the schema of a snapshot")
@@ -643,8 +662,10 @@ class Snapshot:
     def _too_long(self) -> bool:
         return time.monotonic() > self._deadline  # true stops the query
 
-    def _query(self, sql: str, parameters: tuple = ()) -> sqlite3.Cursor:
-        self._deadline = time.monotonic() + QUERY_SECONDS
+    def _query(
+        self, sql: str, parameters: tuple = (), seconds: float | None = None
+    ) -> sqlite3.Cursor:
+        self._deadline = time.monotonic() + (QUERY_SECONDS if seconds is None else seconds)
         return self._db.execute(sql, parameters)
 
     @property
@@ -654,16 +675,28 @@ class Snapshot:
     def close(self) -> None:
         self._db.close()
 
+    def require(self, ecosystems: set[str]) -> None:
+        """SnapshotError if the snapshot has no data for one of these ecosystems."""
+        for ecosystem in sorted(ecosystems - self.ecosystems.keys()):
+            why = f"it has no {ECOSYSTEMS.get(ecosystem, ecosystem)} advisories"
+            raise SnapshotError(_not_consulted(why))
+
     def rows(self, ecosystem: str) -> Iterator[tuple[str, str, str, str]]:
-        """Every advisory row of one ecosystem, to carry into a new snapshot."""
+        """Every advisory row of one ecosystem, to carry into a new snapshot. At most
+        MAX_ENTRIES of them, within ROWS_SECONDS from the first to the last."""
         cursor = self._query(
-            "SELECT ecosystem, name, id, affected FROM advisory WHERE ecosystem = ?", (ecosystem,)
+            "SELECT ecosystem, name, id, affected FROM advisory WHERE ecosystem = ?",
+            (ecosystem,),
+            seconds=ROWS_SECONDS,
         )
-        for row in cursor:
+        for count, row in enumerate(cursor, 1):
+            if count > MAX_ENTRIES:
+                raise SnapshotError(f"the OSV snapshot has more than {MAX_ENTRIES} rows to copy")
+            if self._too_long():  # the progress handler only runs inside a step
+                raise SnapshotError(f"copying the OSV snapshot took longer than {ROWS_SECONDS} s")
             if not all(isinstance(value, str) for value in row):
                 raise SnapshotError("the OSV snapshot is damaged: a value is not text")
             yield row
-            self._deadline = time.monotonic() + QUERY_SECONDS  # read as it is copied
 
     def age_days(self) -> float:
         return (datetime.now(UTC) - self.created).total_seconds() / 86400
@@ -671,12 +704,10 @@ class Snapshot:
     def lookup(self, ecosystem: str, name: str, version: str) -> list[Finding]:
         """A BKT-OSV-001 finding for each MAL advisory naming name at version. Each
         finding's metadata names the ecosystem, name and version it is for: the
-        allowlist matches on those, not on the result it is reported in. An
-        ecosystem the snapshot has no data for is a coverage gap (BKT-LOCK-002),
-        so its packages are not fetched as if they had been looked up."""
-        if ecosystem not in self.ecosystems:
-            why = f"it has no {ECOSYSTEMS.get(ecosystem, ecosystem)} advisories"
-            return [Finding("BKT-LOCK-002", _not_consulted(why), Severity.INFO, name)]
+        allowlist matches on those, not on the result it is reported in.
+        SnapshotError for an ecosystem the snapshot has no data for: callers check
+        that first (State.require), and this stops one that did not."""
+        self.require({ecosystem})
         if not version:
             return []
         try:
@@ -734,6 +765,11 @@ def _read_regular(path: Path, limit: int) -> bytes:
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(path, flags | getattr(os, "O_BINARY", 0))
+    except FileNotFoundError as exc:  # gone since it was seen: a refresh renaming it
+        raise _Changing(f"{path}: {exc}") from exc
+    except OSError as exc:
+        raise SnapshotError(f"{path}: {exc}") from exc
+    try:
         with os.fdopen(fd, "rb") as fh:
             info = os.fstat(fh.fileno())
             if not stat.S_ISREG(info.st_mode):
@@ -756,10 +792,26 @@ class State:
     snapshot: Snapshot | None = None
     message: str | None = None
 
+    def __enter__(self) -> State:
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        if self.snapshot:
+            self.snapshot.close()
+
     @property
     def not_consulted(self) -> bool:
-        """In use, but missing or unreadable: every target is then not_verified, unread."""
+        """In use, but missing or unreadable."""
         return self.status in ("missing", "unreadable")
+
+    def require(self, ecosystems: set[str]) -> None:
+        """SnapshotError, before anything is read or fetched, if the snapshot is in use
+        but cannot be consulted: missing, unreadable, or without one of these ecosystems.
+        The run is then an error (exit 2), never a verdict a flag could soften."""
+        if self.not_consulted:
+            raise SnapshotError(self.message)
+        if self.snapshot:
+            self.snapshot.require(ecosystems)
 
     def to_json(self) -> dict:
         snapshot = self.snapshot
@@ -801,7 +853,7 @@ def consult(flag: bool | None, directory: Path | None = None) -> State:
     Off (disabled) by --no-osv or BUCKTHORN_OSV=0, or when there is no snapshot
     and none was asked for. In use otherwise: asked for, or a snapshot file is
     there (someone ran `osv refresh`). In use but missing or unreadable, it is
-    not consulted, and the caller fails closed (State.not_consulted). A stale
+    not consulted, and the caller stops with an error (State.require). A stale
     one is still used. ValueError for a bad BUCKTHORN_OSV or BUCKTHORN_OSV_STALE_DAYS.
     """
     enabled = enabled_from(flag)
@@ -812,7 +864,7 @@ def consult(flag: bool | None, directory: Path | None = None) -> State:
     try:
         try:
             snapshot = Snapshot(directory)
-        except SnapshotError:
+        except _Changing:
             snapshot = Snapshot(directory)  # once more: a refresh may be between its renames
     except FileNotFoundError:
         if enabled:
