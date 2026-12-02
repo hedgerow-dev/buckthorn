@@ -138,6 +138,48 @@ repos:
       - id: buckthorn-check
 ```
 
+## Guard: allow, warn or block
+
+`buckthorn guard` turns the verdict into one decision, for scripts and
+hooks that have to say yes or no. It reads the same inputs as `scan` and
+`check`, plus `name==version` from PyPI, and adds no new checks.
+
+```bash
+buckthorn guard example_pkg-1.0-py3-none-any.whl
+buckthorn guard uv.lock
+buckthorn guard example-pkg==1.0 --json
+```
+
+| Verdict | `--mode block` (default) | `--mode warn` |
+|---|---|---|
+| `clean` | allow | allow |
+| `flagged` | block | warn |
+| `not_verified` | block (warn with `--allow-not-verified`) | warn |
+
+- **Exit codes:** 0 allow, 1 block, 2 a usage or input error, 3 warn.
+- **Files or specs:** a target is a file only if it has a `/`, starts with
+  `.`, ends like a wheel, sdist or requirements file, or is named like a
+  lockfile or MCP config. Pass a folder as `./dir`. Anything else is a
+  package spec, even when a file of that name is in the folder. A file that
+  is not there is an input error.
+- **Never allowed:** a spec without `==`, a direct URL (`name @ https://...`),
+  a fetch that fails, and a file with nothing in it to check are all
+  `not_verified`. None is ever allowed.
+- **Untrusted input:** put `--` before targets you did not write, so none can
+  become an option: `buckthorn guard -- "$spec"`.
+- **Mode:** `--mode`, or `BUCKTHORN_GUARD_MODE`, else `block`.
+- **Allowlist:** `--allowlist` works as it does for `scan` and `check`.
+- **Output:** one line per block or warn, nothing on allow (`-v` says how
+  many were checked and names each download on stderr). `--json` (or
+  `--format json`) has a `schema_version`, `tool`, `version`, the overall
+  `decision` and its `reason` (null on allow), and per package the `name`,
+  `version`, `source` (`file`, `lockfile` or `pypi`), `verdict`, `decision`,
+  `reason`, `findings`, and `allowed` (allowlisted findings, each with its
+  reason). On an input error it prints `{"schema_version": 1, "error": ...}`
+  and exits 2.
+- Every run reads again. Only downloads are kept, with `--cache-dir`, and
+  they are hash-checked on every read.
+
 ## How well it works
 
 We tested it on packages it had never seen, with the plan committed before

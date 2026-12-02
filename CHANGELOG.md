@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- New `guard` command: allow, warn or block, from what `scan` and `check`
+  find. It reads a wheel, sdist, lockfile or `name==version` from PyPI.
+  Block mode is the default. `not_verified` is never allowed. Exit codes:
+  0 allow, 1 block, 2 input error, 3 warn. `--json` for scripts. A bare
+  name is always a package spec, never a file of that name; pass folders as
+  `./dir`.
+- `check --help` now names `package-lock.json` and `npm-shrinkwrap.json`.
 - `scan` reads VS Code extensions (`.vsix`, from the Marketplace or Open VSX,
   preview): the code that runs when the extension activates (`main`,
   `browser`, `activate`, `deactivate`, bundled or not), the `vscode:uninstall`
