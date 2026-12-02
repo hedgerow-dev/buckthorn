@@ -1,7 +1,8 @@
 # Buckthorn: spec
 
-Status: 0.1, a preview. Written before the code: where they differ, the README
-and `docs/rules.md` describe what ships.
+Status: written for 0.1 (a preview), before the code. Where this differs
+from what ships, the README and `docs/rules.md` describe the current
+release.
 
 ## The one-line version
 
@@ -142,7 +143,8 @@ buckthorn diff requests==2.32.3 requests==2.32.4
 ```
 
 Also: a pre-commit hook, a GitHub Action that runs `buckthorn check` on
-lockfile changes, and an MCP server (`buckthorn mcp`).
+lockfile changes, and an MCP server (`buckthorn mcp`). Commands added since
+(`hf`, `guard`, `init`, `hook`, `osv`) are in the README.
 
 Exit codes follow Hayward: 0 clean, 1 flagged, 2 error, and `not_verified`
 treated as flagged unless the caller opts out.

@@ -44,6 +44,12 @@ code is in that diff.
 released that day, dependencies included. `buckthorn check .mcp.json` reads
 that install set.
 
+**Before an install** (next release). `buckthorn guard` turns a verdict into
+allow, warn or block, and a [Claude Code hook](#in-claude-code-best-effort-hook)
+runs it before an agent's `pip install` or `npm install`. An optional
+[known-malware snapshot](#known-malware-snapshot-optional) checks OSV's
+malware reports first. Read the [known limits](#known-limits) too.
+
 ## Install
 
 Needs Python 3.11 or newer.
@@ -75,6 +81,21 @@ buckthorn scan --format json ./dist                # machine-readable
 - By default `check` reads the file this machine would install for each
   package. `--all-files` reads every platform's.
 
+**On `main`, in the next release.** These are not in 0.3.0 (the latest
+release) or on PyPI yet. Neither is `check` of NuGet (`packages.lock.json`,
+`packages.config`).
+
+```bash
+buckthorn guard example-pkg==1.0                   # allow, warn or block
+buckthorn init --claude-hook                       # CI workflow and the Claude Code hook
+buckthorn hook install                             # only the Claude Code hook
+buckthorn osv refresh                              # offline known-malware snapshot
+```
+
+See [`init`](#set-it-up-with-buckthorn-init), [`guard`](#guard-allow-warn-or-block),
+[the hook](#in-claude-code-best-effort-hook) and
+[the snapshot](#known-malware-snapshot-optional).
+
 ## What the verdict means
 
 | Verdict | Meaning |
@@ -84,9 +105,17 @@ buckthorn scan --format json ./dist                # machine-readable
 | `not_verified` | Something could not be read. Never reported as clean. |
 
 Exit codes: 0 clean, 1 flagged or not_verified (`--allow-not-verified` lets
-not_verified pass), 2 a usage or input error.
+not_verified pass), 2 a usage or input error. `guard` has its own, with 3
+for warn ([below](#guard-allow-warn-or-block)).
+
+From the next release, a lockfile, MCP config or `--allowlist` over 64 MiB,
+or one that is a FIFO, a device or a folder, is not read: that is an input
+error (exit 2).
 
 ## Set it up with `buckthorn init`
+
+On `main`, in the next release: `init` is not in 0.3.0. The workflow it
+writes uses the released v0.3.0 Action.
 
 One command turns on the checks below for every lockfile in a repo:
 
@@ -152,7 +181,16 @@ steps:
 - **Download cache** (from the next release). `cache: "true"` keeps
   downloaded artifacts between runs with `actions/cache`. Only the download
   is saved: every cached file is checked against the lockfile's hash and
-  scanned again on every run.
+  scanned again on every run. The bytes that pass the hash check are the
+  bytes scanned; the file is not opened again in between. Cache files are
+  written whole (to a temp file, then renamed) and owner-only (0600).
+  A cached file, or its hash folder, that is a symlink or a Windows
+  junction is not used: that artifact is `not_verified`. The same goes for
+  `--cache-dir` on the command line.
+- **Next release.** The Action and pre-commit examples here use v0.3.0,
+  which does not yet include NuGet `check`, `cache: "true"`, or OSV
+  snapshot lookups (`action.yml` on `main` already lists inputs for the
+  next release).
 - **All inputs**, including `allowlist` and signed receipts, are in
   [action.yml](https://github.com/hedgerow-dev/buckthorn/blob/main/action.yml).
 
@@ -180,6 +218,8 @@ repos:
 ```
 
 ## Guard: allow, warn or block
+
+On `main`, in the next release (not in 0.3.0).
 
 `buckthorn guard` turns the verdict into one decision, for scripts and
 hooks that have to say yes or no. It reads the same inputs as `scan` and
@@ -221,7 +261,7 @@ buckthorn guard npm:@demo/pkg@1.0.0
   reason). On an input error it prints `{"schema_version": 1, "error": ...}`
   and exits 2.
 - Every run reads again. Only downloads are kept, with `--cache-dir`, and
-  they are hash-checked on every read.
+  they are hash-checked on every read ([how](#in-ci), under download cache).
 - **Unpinned specs:** `--resolve-unpinned` checks `name` or `name>=1` at the
   newest release on PyPI the spec allows (not yanked, no pre-release unless
   only those match). The JSON says which in `version` and `resolved_from`.
@@ -244,6 +284,8 @@ buckthorn guard npm:@demo/pkg@1.0.0
   them an input error, with `"too_many": true` in the JSON.
 
 ## In Claude Code (best-effort hook)
+
+On `main`, in the next release (not in 0.3.0).
 
 A PreToolUse hook. When Claude Code is about to run a plain `pip install`,
 `uv add`, `npm install`, `npx` or `claude mcp add` (the full list is below),
@@ -587,6 +629,8 @@ fetches and scans again, so each one waits for the download and the scan.
 
 ## Known-malware snapshot (optional)
 
+On `main`, in the next release (not in 0.3.0).
+
 Buckthorn reads what a package does. It cannot know that a release was
 already reported as malware. OSV publishes the OpenSSF malicious-packages
 reports (advisory ids starting with `MAL-`), so Buckthorn can keep an
@@ -651,14 +695,48 @@ buckthorn guard example-pkg==1.0
 
 In CI, refresh before the check. The snapshot goes to the runner's cache
 folder, where the Action's `check` finds it. Use the same Buckthorn release
-for both:
+for both.
+
+**This needs the next release.** Buckthorn 0.3.0 on PyPI has no `osv`
+command, and the v0.3.0 Action does not read a snapshot, so do not pair
+`osv refresh` with `@v0.3.0`. Once that release is out, pin both lines to
+the same version (PyPI has no `v`; the Action tag does):
 
 ```yaml
-- run: pipx run buckthorn osv refresh
-- uses: hedgerow-dev/buckthorn@v0.3.0
+- run: pipx run --spec buckthorn==<version> buckthorn osv refresh
+- uses: hedgerow-dev/buckthorn@v<version>
   with:
     lockfile: uv.lock
 ```
+
+## Known limits
+
+- **The hook is a speed bump, not a sandbox.** POSIX and Bash only, no
+  PowerShell. `buckthorn check` on the lockfile in CI is the real check of
+  the resolved tree.
+- **Dependencies of dependencies are not followed** by `guard` (for package
+  specs) or the hook. For extras, only the direct dependencies they add are
+  checked. A lockfile given to `guard` or `check` still includes every pin.
+- **npm semver ranges** (`^1`, `~1.2`) are not resolved, so the hook asks
+  about them (not checked) and `guard` reports them as `not_verified`.
+- **The hook's lockfile and settings rules can be bypassed.** `uv sync`, a
+  plain `uv run` and a bare `npm install` pass silently when the lockfile is
+  not older than the manifest, so an agent that edits `pyproject.toml` and
+  then runs `touch uv.lock` gets past it. `git stash`, `git checkout .`,
+  `git restore .`, `git clean` and `git reset --hard` can revert the hook's
+  settings or the allowlist. Commit those files.
+- **No verdict cache.** Every run fetches (or reads the download cache) and
+  scans again.
+- **The snapshot is malware only** (`MAL-*`), not CVEs. Local wheels and
+  sdists, NuGet and MCP configs are not looked up yet.
+- **Uninstall the hook first.** The hook entry runs `buckthorn hook claude`,
+  so `buckthorn` must be on Claude Code's `PATH`. If Buckthorn is removed, or
+  not on that PATH, while the entry stays, every Bash call and file edit is
+  blocked. Run `buckthorn hook uninstall` (or remove the entry from
+  `.claude/settings.json`) before you remove Buckthorn.
+- **Install with pipx or in a venv,** not `pip install --user`. Once the hook
+  starts, it runs guard as `python -I -m buckthorn` with the same interpreter,
+  which skips user site-packages.
 
 ## How well it works
 
