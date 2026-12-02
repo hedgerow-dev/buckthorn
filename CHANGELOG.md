@@ -20,6 +20,62 @@
   `UV_*` variable off a short safe-list, a project `pip.conf` or `uv.toml`,
   `[tool.uv]` index or source settings, and a local path named like the
   spec. Read-only commands, `uv sync` and a plain `uv run` pass silently.
+- The Claude Code hook reads more: `-r` requirements files (hash-pinned
+  ones checked as `check` reads them, other lines as specs), extras (with
+  the direct dependencies they add), `poetry add`, `pdm add`,
+  `pipenv install`, `npm install`/`i`/`add`, `npx`, `pnpm add`/`dlx`,
+  `yarn add`/`dlx`, `bun add`, `bunx`, and `claude mcp add` of a server
+  launched by uvx, uv, pipx, npx, bunx or pnpm dlx. One call checks at most
+  40 packages (`BUCKTHORN_HOOK_MAX_PACKAGES`); more is not checked. npm
+  semver ranges, transitive dependencies, user and global config and
+  PowerShell are still not checked. `uv sync`, a plain `uv run` and a bare
+  `npm install` now pass silently only when the lockfile is not older than
+  `pyproject.toml` or `package.json` (or with `--locked`/`--frozen`);
+  `npm ci` passes.
+- The hook adds a second entry on `Edit|Write|MultiEdit|NotebookEdit` that
+  denies edits of `buckthorn-allow.json` and `.claude/settings*.json`
+  anywhere, symlinks resolved. `buckthorn hook install` upgrades a
+  Bash-only install without `--force`.
+- `guard` reads `npm:name@version` (or `@tag`) from registry.npmjs.org, with
+  the tarball checked against the registry's integrity before it is read.
+  `guard` now checks the direct dependencies that a spec's extras add
+  (`required_by` in the JSON); `--max-extra-deps` caps them.
+- `buckthorn init --claude-hook` also installs the Claude Code hook. Bad
+  input to init (as with a bad `--branch`) writes neither.
+- Hook hardening from a security review. Now not checked: `npx -p` running
+  any command but the `-p` package's own; `claude mcp` with an option
+  before `add`; `claude mcp add -e` with an npm, pnpm, yarn or bun
+  variable, `NODE_OPTIONS`, `NODE_PATH`, `HOME` or `XDG_CONFIG_HOME` (names
+  in any case); a uvx, uv or pipx server with another `--python`; an option
+  whose value starts with `-`; `uv sync`/`uv run` with `--config-file`,
+  `-C`, `--env-file` or attached `-c` code; npm `vx`-style versions; a
+  local folder named like a spec with extras or a version. Config files are
+  read in every folder from the working directory up to the project root
+  and in your home folder (`~/.npmrc`, `~/.yarnrc*`, `~/.bunfig.toml`,
+  pip's and uv's user config). `.npmrc` and `.yarnrc` pass only with
+  settings on a short safe-list, so `tag` and `before` count;
+  `bunfig.toml` scopes, `.yarnrc.yml` plugins and scopes, `.pnpmfile.cjs`,
+  `.pdm.toml` and `[tool.pdm] resolution` count too. Requirements files:
+  options after a spec, a `--hash` other than sha256, `${VAR}`, a comment
+  line ending in `\`, a symlinked folder on the way and anything but a
+  regular file are not checked. The lockfile-age rule compares every
+  `pyproject.toml` or `package.json` below the lockfile (workspace
+  members), and `npm ci` and `uv sync --locked` now go through the
+  variable and config rules. Any Bash command that names a `.claude`
+  folder, or runs inside one, is asked about whatever
+  `BUCKTHORN_HOOK_UNCHECKED` says. The edit entry reads `NotebookEdit` by
+  `notebook_path` and expands `~`. Messages show a URL only as scheme and
+  host.
+- `check`: a requirements line with a `--hash` other than sha256 (sha384,
+  sha512) is now not_verified even when it also has a sha256: pip accepts
+  any of them, so checking the sha256 file alone was not enough. A comment
+  line ending in `\` no longer hides the next line (pip ends a comment at
+  the line's end).
+- `guard npm:`: the registry's sha1 `shasum` is used only when there is no
+  `integrity` at all; an `integrity` with no usable sha512 is not_verified.
+  The package document is fetched in npm's abbreviated form, so packages
+  with many versions stay under the size cap. Extras that constrain one
+  dependency more than once are not_verified.
 - `guard` skips a release file whose `requires_python` excludes the running
   Python, as pip does. `guard --resolve-unpinned` also skips yanked files.
   Other commands pick files as before.
