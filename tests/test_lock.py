@@ -101,6 +101,8 @@ def test_requirements_lines_that_cannot_be_checked_say_so(tmp_path, line):
         ("demo-lib==1.0 \\\n  --hash=sha256:aa\n", ["demo-lib==1.0   --hash=sha256:aa"]),
         ("demo-lib==1.0 \\\n# between\nother==2\n", ["demo-lib==1.0", "other==2"]),
         ("demo-lib==1.0 \\", ["demo-lib==1.0"]),
+        # Only the one continuation backslash goes: not a leading one, not a second.
+        ("\\demo-lib==1.0 \\\\\nx\n", ["\\demo-lib==1.0 \\x"]),
     ],
 )
 def test_requirement_lines_join_continuations_as_pip_does(text, lines):

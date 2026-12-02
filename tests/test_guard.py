@@ -631,3 +631,20 @@ def test_extra_metadata_from_a_file_is_read_from_the_file_guard_picks(monkeypatc
     requirement = Requirement("example-pkg[fast]")
     assert guard._extra_deps(requirement, "1.0", None, skip_yanked=True) == (["demo-lib"], None)
     assert built == [{"match_python": True, "skip_yanked": True}]
+
+
+def test_a_package_asked_for_in_different_ways_across_targets_is_not_verified(
+    make_wheel, monkeypatch, capsys
+):
+    pypi = FakePyPI()
+    _with_extras(pypi, make_wheel, ['demo-lib>=1; extra == "fast"'], {"demo_lib/a.py": ""})
+    monkeypatch.setattr(lock, "fetch_url", pypi)
+    argv = ["guard", "--json", "--resolve-unpinned", "example-pkg[fast]==1.0"]
+    # demo-lib==1.2 as a target, demo-lib>=1 from the extras: pip joins them.
+    assert main([*argv, "demo-lib==1.2"]) == 1
+    joined = [p for p in _json(capsys)["packages"] if p["name"] == "demo-lib"]
+    assert len(joined) == 2
+    assert all(p["verdict"] == "not_verified" for p in joined)
+    assert "asked for in 2 different ways" in joined[0]["reason"]
+    # The same constraint twice is one way: checked as usual.
+    assert main([*argv, "demo-lib>=1"]) == 0

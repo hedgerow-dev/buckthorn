@@ -292,7 +292,7 @@ with or without a path (`.venv/bin/pip`, `/usr/bin/python3`):
 | `pnpm add` | npm specs, `-D`, `-g`, `-E` |
 | `yarn add` | npm specs, `-D`/`--dev`, `-E`/`--exact` |
 | `bun add` | npm specs, `-d`/`-D`/`--dev`, `-E`/`--exact` |
-| `npx [-y] [-p SPEC]... CMD [args]` | the `-p` packages, else `CMD` as the package. With `-p`, `CMD` must be named like one of the `-p` packages (`npx -p @demo/cli cli`); anything else (a path, a shell, `node`, an installer) is not checked |
+| `npx [-y] [-p SPEC]... CMD [args]` | the `-p` packages, else `CMD` as the package. With `-p`, `CMD` must be named exactly like one of the `-p` packages (`npx -p @demo/cli cli`) and must not be a program already on `PATH`; anything else (a path, a shell, `node`, `perl`, an installer) is not checked, and so is inline code (`-e`, `-c`, `-Ic`, `--eval`) or an installer or wrapper word in its arguments |
 | `bunx SPEC [args]`, `pnpm dlx SPEC [args]`, `yarn dlx SPEC [args]` | that package |
 | `claude mcp add [-s S] [-e K=V]... [-t stdio] NAME -- CMD [args]` | the server's package, when `CMD` is `uvx`, `uv tool run`, `uv run --with`, `pipx run`, `npx`, `bunx` or `pnpm dlx` |
 
@@ -320,13 +320,18 @@ dependency the extras add on this Python (its `Requires-Dist` with an
 The message says which package pulled one in. Extras that constrain one
 dependency more than once (`demo-lib<2` and `demo-lib!=1.9`) are not
 verified: pip joins the ranges, and could pick a version neither alone does.
+The same goes across one call: a package named as a spec and also added by
+another spec's extras, or added by two specs' extras, in different ways
+(`'example-pkg[fast]' 'demo-lib==1.2'` where the extra asks for
+`demo-lib>=1`) is not verified.
 
 **Requirements files** (`-r FILE`, several allowed, with or without plain
 specs) are read from the session's working directory. A file where every
 line has `--hash` is checked exactly as `buckthorn check` checks it. Other
 lines (`name==1.0` or `name>=1` with no hash) are checked as specs. The
 message says which file a package came from. Not checked: a file outside
-the project, a symlink or a path through a symlinked folder, anything but a
+the project, a path with a `..` in it, a symlink or a path through a
+symlinked folder, anything but a
 regular file, a file that cannot be read, a hash-pinned file named like an
 archive (`requirements.zip`), `-e`, `-r` or `-c` inside it, any option line
 (`--index-url`, `-f` and the like), an option after a spec
@@ -354,9 +359,17 @@ workspaces (`-w`), `--registry`, `npm exec`, `claude mcp add-json`,
 `add-from-claude-desktop`, `claude mcp` with an option before `add`, an
 HTTP or SSE MCP server, a server run by docker or a local script, a server
 `-e` that sets `PATH`, `HOME`, `XDG_CONFIG_HOME`, `NODE_OPTIONS`,
-`NODE_PATH`, or a Python, uv, pip, npm, pnpm, yarn or bun variable (in any
-case), a uvx, uv or pipx server with `--python` other than Buckthorn's own
-Python, an option whose value starts with `-`, and other installers (pipx,
+`NODE_PATH`, a proxy or TLS variable (`HTTP_PROXY`, `HTTPS_PROXY`,
+`ALL_PROXY`, `NODE_TLS_REJECT_UNAUTHORIZED`, `NODE_EXTRA_CA_CERTS`,
+`SSL_CERT_FILE`, `SSL_CERT_DIR`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`), or
+a Python, uv, pip, npm, pnpm, yarn or bun variable (in any case), a uvx, uv
+or pipx server with `--python` other than Buckthorn's own Python, or with an
+option that changes which file is installed or how it is built
+(`--no-binary`, `--no-binary-package`, `--no-build`, `--no-build-isolation`,
+`--python-platform`, `-C`/`--config-setting`, `--index-strategy`,
+`--allow-insecure-host`, `-b`/`--build-constraints`, `--keyring-provider`)
+or one this hook does not know, an option whose value starts with `-`, and
+other installers (pipx,
 uvx, conda, rye, pixi, hatch). Messages never show `-e` values, option
 values or credentials: a URL shows only its scheme and host.
 
@@ -370,20 +383,30 @@ else than the release guard reads:
   `UV_NO_CACHE`, `UV_COLOR`, `UV_NO_PROGRESS`, `UV_PYTHON_INSTALL_DIR`,
   `UV_TOOL_DIR`, `UV_TOOL_BIN_DIR`, `UV_LINK_MODE` and `UV_CONCURRENT_*`.
   The message names the variable, never its value.
+- For every tool, a proxy or TLS variable in Claude Code's environment, in
+  any case: the same list as for `claude mcp add -e` above. A proxy set for
+  a whole machine therefore makes every install not checked.
 - A `pip.conf`, `uv.toml` or `.uv.toml` in the working directory or any
   folder above it up to the project root (`$CLAUDE_PROJECT_DIR`, else the
   git root). The other config files below are looked for in the same
   folders.
-- An index, `find-links`, constraint or `pre` in your own
-  `~/.config/pip/pip.conf`, `~/.pip/pip.conf` or
-  `~/Library/Application Support/pip/pip.conf`, or an index or other source
-  setting in `~/.config/uv/uv.toml`. The message names the file, never what
-  is in it.
+- An index, `find-links`, constraint, `pre`, `no-binary`, `only-binary`,
+  `prefer-binary`, `proxy`, `trusted-host`, `cert` or `config-settings` in
+  your own `~/.config/pip/pip.conf`, `~/.pip/pip.conf`,
+  `~/Library/Application Support/pip/pip.conf` or
+  `$XDG_CONFIG_HOME/pip/pip.conf`, or in the `pip.conf` of the environment
+  pip runs in (`$VIRTUAL_ENV/pip.conf`, or `.venv/pip.conf` for
+  `.venv/bin/pip`, `~/venv/pip.conf` for `~/venv/bin/pip`). An index or other source setting in
+  `~/.config/uv/uv.toml` or `$XDG_CONFIG_HOME/uv/uv.toml`. The message
+  names the file, never what is in it.
 - For uv, a `pyproject.toml` there whose `[tool.uv]` sets `index`,
   `index-url`, `extra-index-url`, `find-links`, `sources`, `prerelease`,
   `resolution`, `exclude-newer`, `constraint-dependencies`,
-  `override-dependencies`, `no-binary`, `no-build-isolation-package` or
-  `pip`, or that cannot be read.
+  `override-dependencies`, `no-binary`, `no-binary-package`,
+  `no-build-isolation`, `no-build-isolation-package`, `index-strategy`,
+  `config-settings`, `allow-insecure-host` or `pip`, or that cannot be read
+  (a FIFO, a symlink, over 1 MB, not TOML, or nested too deeply). The same
+  goes for a `Pipfile`.
 - A file or folder in the working directory with the same name as a spec's
   package, with or without extras or a version (pip reads `demo-lib[fast]`
   as `./demo-lib` when that is there).
@@ -398,12 +421,19 @@ else than the release guard reads:
   `package-lock`, `update-notifier`, `color`, `email`, `prefix`, `cache`,
   `init-*`, and the
   login line for registry.npmjs.org): a registry, a scoped registry, `tag`
-  and `before` all count. A `.yarnrc.yml` that sets `npmRegistryServer`,
-  `npmScopes`, `plugins` or `yarnPath`. A `bunfig.toml` with an `[install]`
-  `registry` or `[install.scopes]`. Any `.pnpmfile.cjs`. The same files in
-  your home folder (`~/.npmrc`, `~/.yarnrc`, `~/.yarnrc.yml`,
-  `~/.bunfig.toml`) count too. A config file over 1 MB, a symlink, or one
-  that cannot be read counts as redirecting.
+  and `before` all count. A `.yarnrc.yml` with any line but a plain
+  top-level `key: value` whose key is on a short safe-list (`nodeLinker`,
+  `enableTelemetry`, `compressionLevel`,
+  `enableImmutableInstalls`, `enableProgressBars`, `enableColors`, `nmMode`,
+  `defaultSemverRangePrefix`, `httpTimeout`, `networkConcurrency`,
+  `enableHardenedMode`, `enableScripts`, `enableInlineBuilds`): nesting,
+  quotes, escapes, anchors and tags all count. A `bunfig.toml` with an
+  `[install]` `registry`, `minimumReleaseAge` or `[install.scopes]`, or a
+  top-level `preload`. Any `.pnpmfile.cjs`. The same files in your home
+  folder (`~/.npmrc`, `~/.yarnrc`, `~/.yarnrc.yml`, `~/.bunfig.toml`) count
+  too, as do pnpm's `~/.config/pnpm/rc` and `~/Library/Preferences/pnpm/rc`, and `$XDG_CONFIG_HOME/.bunfig.toml` and `$XDG_CONFIG_HOME/pnpm/rc`
+  when that is set. A config file over 1 MB, a symlink, or one that cannot
+  be read counts as redirecting.
 
 The global npm config (`$PREFIX/etc/npmrc`) and poetry's and pdm's user
 config are not read. Neither are `overrides` and `resolutions` in
@@ -442,9 +472,11 @@ could edit `pyproject.toml` and then run `uv sync`. These pass with no
 output only when the lockfile (`uv.lock`; `package-lock.json` or
 `npm-shrinkwrap.json`) sits next to the nearest manifest (`pyproject.toml`,
 `package.json`) from the working directory up, and is not older than it or
-than any manifest below it (workspace members), skipping `node_modules` and
-dot-folders such as `.venv`. More than 500 manifests or 10,000 folders is
-not checked. `uv sync` and `uv run` with `--locked`, `--frozen` or
+than any manifest below it (workspace members), compared to the
+nanosecond. It skips dot-folders such as `.venv`, and `node_modules`,
+`venv`, `site-packages`, `__pycache__`, `build`, `dist`, `target` and
+`vendor`. A symlinked folder below the lockfile, a folder that cannot be
+read, or more than 500 manifests or 10,000 folders is not checked. `uv sync` and `uv run` with `--locked`, `--frozen` or
 `--no-sync`, and `npm ci`, skip the age rule (they install the lockfile as
 it is, or fail). All of them still go through the variable and config file
 rules above, except the `pyproject.toml` and `Pipfile` settings, which the
@@ -454,8 +486,14 @@ the lockfile gets past it. `uv sync` and `uv run` with an index,
 `--upgrade`, `--upgrade-package`, `--prerelease`, `--resolution`,
 `--directory`, `--project`, `--config-file`, `--config-setting`/`-C`,
 `--env-file` or a similar option, and `uv run` with `--with`, `--from`,
-`--script`, `-c` or `-e` (attached code too), a `.py` file, a URL or an
-installer, are not checked.
+`--script`/`-s`, a uv option this hook does not know, inline code (`-c`,
+`-e`, `-E`, attached code, and combined flags such as `-Ic`, `-Bc` or
+`-ne`; `-Werror` is not code), a
+`.py` file, a URL, or an installer or wrapper word in any argument (split
+on spaces, quotes, commas and brackets too), are not checked. So is
+`uv run` of an interpreter, shell or runtime (`python`, `bash`, `node`,
+`perl` and the like), even `uv run python -m pytest`: such a program runs
+whatever code it is given. Run `uv run pytest` instead.
 
 **What happens.**
 
@@ -507,14 +545,23 @@ its own findings or remove the hook that way. So is a command that names a
 `.claude` folder at all (`rm -rf .claude`, `mv`, `ln`, `git checkout --
 .claude`, `git restore .claude`, `cd .claude`), or uses a glob or `$` next
 to `buckthorn-` or `.claude`, and every command run while the working
-directory (links resolved) is inside a `.claude` folder. So is a glob or
-brace pattern that could match `.claude` or `buckthorn-allow.json`: a path
-part that starts with a dot (`.cl*`, `.??*`, `{.claude,x}`, `~/.c*`), or a
-last part whose fixed text all appears in `buckthorn-allow.json` (`bu*`,
-`*allow*`, `*.json`). `ls *.py` or `pytest tests/*` stay silent. This is a
-text match, so it is best effort too: a bare `*` (`rm -rf *`), a glob in a
-variable, or a shell with `dotglob` set can still match these files unseen. A `buckthorn-allow.json` that is a symlink
-denies the install.
+directory (as given, or with links resolved) is inside a `.claude` folder.
+That includes worktrees Claude Code makes under `.claude/worktrees/`: in
+one, every Bash call is asked about. Put worktrees elsewhere if that gets in
+the way. So is a glob or brace pattern that could match `.claude` or
+`buckthorn-allow.json`: a dot part that could match `.claude` (`.cl*`,
+`.??*`, `.*`, `{.claude,x}`, `~/.c*`), or a last part that could match
+`buckthorn-allow.json` in any folder (`bu*`, `*allow*`, `*.json`,
+`config/*.json`, `[b]*`). Patterns the shell reads differently from this
+check are asked about unread: a character class (`[[:alpha:]]`), a brace
+range (`{a..c}`, so `{1..10}` too) and a last part made only of bracket
+groups or only `?`; `[^x]` is read as `[!x]`. `ls *.py`, `pytest tests/*`,
+`ls .github/workflows/*.yml` and `jq '.items[0]' f.txt` stay silent;
+`jq . config/*.json` is asked about, since `*.json` could name the
+allowlist. This is a text match, so it is best effort too: a bare `*`
+(`rm -rf *`), a glob in a variable, or a shell with `dotglob` set can still
+match these files unseen. A `buckthorn-allow.json` that is a symlink denies
+the install.
 
 Known gap: `git stash`, `git checkout .`, `git restore .`, `git clean` or
 `git reset --hard` can revert an uncommitted change to `.claude/settings*.json`

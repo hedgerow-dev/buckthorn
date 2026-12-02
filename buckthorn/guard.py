@@ -126,6 +126,7 @@ def run(
         )
     for dep, required_by in added:
         entries.append((*_release(dep, cache_dir, resolve_unpinned)[0], required_by))
+    _mark_joined(entries)
     results = [entry[4] for entry in entries]
     _apply_allowlist(results, allowlist or [])
     if write_allowlist:
@@ -177,6 +178,26 @@ def run(
             "seconds": round(time.monotonic() - started, 3),
         },
     }
+
+
+def _mark_joined(entries: list[tuple[str, str, str, str, Result, str | None]]) -> None:
+    """A PyPI package named more than once in one run (as targets, or added by
+    extras) with different versions, ranges, extras or markers: pip joins them and
+    may install a version none of them picks alone, so each is not_verified."""
+    ways: dict[str, set[str]] = {}
+    for given, source, *_ in entries:
+        if source == "pypi":
+            requirement = Requirement(given)
+            key = f"{sorted(requirement.extras)}{requirement.specifier}{requirement.marker}"
+            ways.setdefault(canonicalize_name(requirement.name), set()).add(key)
+    for given, source, _, _, result, _ in entries:
+        name = canonicalize_name(Requirement(given).name) if source == "pypi" else ""
+        if len(ways.get(name, ())) > 1:
+            message = (
+                f"{name} is asked for in {len(ways[name])} different ways in this install; "
+                "pip joins them and may install a version none of them picks alone"
+            )
+            result.findings.append(Finding("BKT-LOCK-002", message, Severity.INFO, given))
 
 
 def is_local(target: str) -> bool:

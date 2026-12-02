@@ -26,6 +26,8 @@ def clean_env(monkeypatch, tmp_path):
         prefixes = ("PIP_", "UV_", "NPM_CONFIG_", "YARN_", "BUN_CONFIG_", "POETRY_", "PDM_")
         if name.upper().startswith((*prefixes, "PIPENV_", hook.MAX_PACKAGES_ENV)):
             monkeypatch.delenv(name)
+        elif hook._TLS_ENV.fullmatch(name.upper()) or name in ("VIRTUAL_ENV", "XDG_CONFIG_HOME"):
+            monkeypatch.delenv(name)
     monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(tmp_path))
     monkeypatch.setenv("EXAMPLE_TOKEN", SECRET)
     # The user's own ~/.npmrc and pip.conf are read: keep the real ones out of tests.
@@ -1313,7 +1315,8 @@ def test_a_project_npm_config_with_a_registry_is_not_checked(
     assert out["permissionDecision"] == "ask"
     assert "may set a registry" in out["permissionDecisionReason"]
     assert fake.calls == []
-    (tmp_path / config).write_text("fund=false\n")  # no registry: checked
+    safe = "nodeLinker: node-modules\n" if config == ".yarnrc.yml" else "fund=false\n"
+    (tmp_path / config).write_text(safe)  # no registry: checked
     assert _run(monkeypatch, capsys, _event("npm i demo-lib", cwd=str(tmp_path))) is None
     assert len(fake.calls) == 1
 
@@ -1450,7 +1453,7 @@ def test_requirements_outside_the_project_or_linked_are_not_checked(monkeypatch,
     (project / "via").symlink_to(project / "real")
     os.mkfifo(project / "pipe.txt")
     cases = {
-        "../outside/requirements.txt": "outside the project",
+        "../outside/requirements.txt": "has a .. in its path",
         str(outside / "requirements.txt"): "outside the project",
         "linked.txt": "symlink",
         "alias.txt": "symlink",
@@ -2170,3 +2173,382 @@ def test_the_missing_path_warning_names_file_edits(project, monkeypatch, capsys)
     monkeypatch.setattr(hook.shutil, "which", lambda name: None)
     assert hook.install(project / ".claude" / "settings.json", None, False, False) == 0
     assert "every file edit" in capsys.readouterr().err
+
+
+# --- second review ---------------------------------------------------------------------------
+
+
+def test_a_requirements_path_with_dot_dot_is_not_checked(monkeypatch, capsys, tmp_path):
+    # pip opens via/../real/requirements.txt through the link at via; normpath drops it.
+    fake = _guard(monkeypatch, _report("allow"))
+    project, outside = tmp_path / "project", tmp_path / "outside"
+    (project / "real").mkdir(parents=True)
+    (outside / "sub").mkdir(parents=True)
+    (outside / "real").mkdir()
+    (project / "real" / "requirements.txt").write_text("demo-lib\n")
+    (outside / "real" / "requirements.txt").write_text("evil-pkg\n")
+    (project / "via").symlink_to(outside / "sub")
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(project))
+    for file in ("via/../real/requirements.txt", "real/../real/requirements.txt"):
+        out = _run(monkeypatch, capsys, _event(f"pip install -r {file}", cwd=str(project)))
+        assert "has a .. in its path" in out["permissionDecisionReason"], file
+    assert fake.calls == []
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "npx -y -p @demo/perl perl -e 'system(1)'",
+        "claude mcp add s -- npx -y -p @demo/perl perl -e x",
+        "npx -y -p @demo/tool tool -e x",
+        "npx -y -p @demo/tool tool -Ic x",
+        "npx -y -p @demo/tool tool --eval=x",
+        "npx -y -p @demo/tool tool run,sh",
+        "npx -y -p @demo/tool ./tool",
+        "npx -y -p @demo/Tool tool",
+        "npx -y -p @demo/onpath onpath",
+    ],
+)
+def test_npx_with_p_never_runs_a_program_on_path_or_inline_code(monkeypatch, command):
+    on_path = {"perl", "onpath"}
+    monkeypatch.setattr(hook.shutil, "which", lambda n: f"/usr/bin/{n}" if n in on_path else None)
+    assert hook.parse(command).kind == "not_checked", command
+
+
+def test_npx_with_p_and_its_own_command_not_on_path_is_checked(monkeypatch):
+    monkeypatch.setattr(hook.shutil, "which", lambda name: None)
+    parsed = hook.parse("npx -y -p @demo/tool@1.0.0 tool --port 1")
+    assert (parsed.kind, parsed.specs) == ("install", ("npm:@demo/tool@1.0.0",))
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "uv run --frozen python -Ic 'import subprocess'",
+        "uv run --frozen python -Bc x",
+        "uv run --frozen python -uc x",
+        "uv run --frozen tool -Ex",
+        "uv run --frozen -s tool.sh",
+        "uv run --frozen --python 3 -s tool.sh",
+        "uv run --frozen python -m http.server",
+        "uv run --frozen python3.12 tool",
+        "uv run --frozen perl tool.pl",
+        "uv run --frozen node tool.js",
+        "uv run --frozen bash tool.sh",
+        "uv run --frozen tool a,pip",
+        "uv run --frozen --not-a-uv-option tool",
+    ],
+)
+def test_uv_run_with_inline_code_or_an_interpreter_is_not_checked(command):
+    assert hook.parse(command).kind == "not_checked", command
+
+
+def test_installer_words_are_found_inside_quotes_commas_and_brackets():
+    assert hook._runs_code(['["pip","install","x"]'])
+    assert hook._runs_code(["a,'npm'"])
+    assert not hook._runs_code(["--port", "8080", "-v"])
+    for command in (
+        'uv run --frozen tool \'["pip","install","x"]\'',
+        'npx -y -p @demo/tool tool \'["pip","install","x"]\'',
+    ):
+        assert hook.parse(command).kind in ("ask", "not_checked"), command
+
+
+def test_uv_run_still_reads_the_program_own_options():
+    # -s, -e and the like after the program are its own, not uv's.
+    for command in (
+        "uv run --frozen pytest -s",
+        "uv run --frozen pytest -vv -x",
+        "uv run --frozen pytest -Werror",
+    ):
+        assert hook.parse(command).kind == "locked", command
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cp evil.json [^a]uckthorn-allow.json",
+        "tee buckthorn[^a]allow.json",
+        "cp evil.json [[:lower:]]uckthorn-allow.json",
+        "cp evil.json [b][u][c][k][t][h][o][r][n][-][a][l][l][o][w][.][j][s][o][n]",
+        "rm [b]*",
+        "cp evil.json {a..c}uckthorn-allow.json",
+        "rm -rf .[^x]laude",
+        "rm -rf .[[:alpha:]]laude",
+        "cp x bu[[:alpha:]]kthorn-allow.json",
+        "cp evil.json " + "?" * 20,  # as long as buckthorn-allow.json, and only it
+        # A pattern that could name the allowlist asks in any folder; *.json can.
+        "jq . config/*.json",
+        "git diff '*.json'",
+    ],
+)
+def test_glob_forms_the_shell_reads_differently_are_asked(command):
+    assert hook.parse(command).kind == "ask", command
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "ls .github/workflows/*.yml",
+        "rm -rf .pytest_cache/*",
+        "jq '.items[0]' f.txt",
+        "jq '.[:3]' f.json",
+        "curl 'https://example.invalid/.well-known/x?a=1'",
+        "pytest tests/**",
+    ],
+)
+def test_dot_folders_that_cannot_be_claude_stay_silent(command):
+    assert hook.parse(command).kind == "none", command
+
+
+@pytest.mark.parametrize(
+    "option",
+    [
+        "--no-binary",
+        "--no-binary-package demo-lib",
+        "--no-build-isolation",
+        "--python-platform x86_64-unknown-linux-gnu",
+        "-C k=v",
+        "--config-setting k=v",
+        "--index-strategy unsafe-best-match",
+        "--allow-insecure-host example.invalid",
+        "-b c.txt",
+        "--build-constraints c.txt",
+        "--no-build",
+        "--not-an-option",
+    ],
+)
+def test_mcp_add_launch_options_that_change_the_artifact_are_not_checked(option):
+    for launch in ("uvx", "uv tool run"):
+        command = f"claude mcp add s -- {launch} {option} demo-lib"
+        assert hook.parse(command).kind == "not_checked", command
+
+
+@pytest.mark.parametrize(
+    ("setup", "command", "shown"),
+    [
+        ("venv", "pip install demo-lib", "$VIRTUAL_ENV/pip.conf"),
+        ("local", ".venv/bin/pip install demo-lib", ".venv/pip.conf"),
+        ("local", ".venv/bin/python -m pip install demo-lib", ".venv/pip.conf"),
+        ("home", "~/venv/bin/pip install demo-lib", "~/venv/pip.conf"),
+        ("home:.config/pnpm/rc", "pnpm add demo-lib", "~/.config/pnpm/rc"),
+        ("home:Library/Preferences/pnpm/rc", "pnpm add demo-lib", "~/Library/Preferences/pnpm/rc"),
+        ("xdg:pip/pip.conf", "pip install demo-lib", "$XDG_CONFIG_HOME/pip/pip.conf"),
+        ("xdg:uv/uv.toml", "uv add demo-lib", "$XDG_CONFIG_HOME/uv/uv.toml"),
+        ("xdg:.bunfig.toml", "bun add demo-lib", "$XDG_CONFIG_HOME/.bunfig.toml"),
+        ("xdg:pnpm/rc", "pnpm add demo-lib", "$XDG_CONFIG_HOME/pnpm/rc"),
+    ],
+)
+def test_venv_and_xdg_configs_are_read(monkeypatch, capsys, tmp_path, setup, command, shown):
+    fake = _guard(monkeypatch, _report("allow"))
+    texts = {
+        "pip.conf": "[global]\nno-binary = :all:\n",
+        "uv.toml": 'index-strategy = "unsafe-best-match"\n',
+        ".bunfig.toml": '[install]\nregistry = "https://example.invalid/"\n',
+        "rc": "registry=https://example.invalid/\n",
+    }
+    if setup == "venv":
+        path = tmp_path / "env" / "pip.conf"
+        monkeypatch.setenv("VIRTUAL_ENV", str(tmp_path / "env"))
+    elif setup == "local":
+        path = tmp_path / ".venv" / "pip.conf"
+    elif setup == "home":
+        path = Path(os.environ["HOME"]) / "venv" / "pip.conf"
+    elif setup.startswith("home:"):
+        path = Path(os.environ["HOME"]) / setup.partition(":")[2]
+    else:
+        path = tmp_path / "xdg" / setup.partition(":")[2]
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    path.parent.mkdir(parents=True)
+    path.write_text(texts[path.name])
+    out = _run(monkeypatch, capsys, _event(command, cwd=str(tmp_path)))
+    assert f"{shown} may set a" in out["permissionDecisionReason"]
+    assert fake.calls == []
+
+
+@pytest.mark.parametrize(
+    "key", ["only-binary", "prefer-binary", "proxy", "trusted-host", "cert", "config-settings"]
+)
+def test_more_pip_conf_keys_are_not_checked(monkeypatch, capsys, tmp_path, key):
+    path = Path(os.environ["HOME"]) / ".config" / "pip" / "pip.conf"
+    path.parent.mkdir(parents=True)
+    path.write_text(f"[global]\n{key} = x\n")
+    out = _run(monkeypatch, capsys, _event("pip install demo-lib", cwd=str(tmp_path)))
+    assert "may set a package index" in out["permissionDecisionReason"]
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "no-binary-package",
+        "no-build-isolation",
+        "index-strategy",
+        "config-settings",
+        "allow-insecure-host",
+    ],
+)
+def test_more_uv_toml_keys_are_not_checked(monkeypatch, capsys, tmp_path, key):
+    path = Path(os.environ["HOME"]) / ".config" / "uv" / "uv.toml"
+    path.parent.mkdir(parents=True)
+    path.write_text(f'{key} = "x"\n')
+    out = _run(monkeypatch, capsys, _event("uv add demo-lib", cwd=str(tmp_path)))
+    assert "may set a package index" in out["permissionDecisionReason"]
+
+
+@pytest.mark.parametrize(
+    ("config", "text"),
+    [
+        (".yarnrc.yml", '"npm\\x52egistryServer": "https://example.invalid"\n'),
+        (".yarnrc.yml", "packageExtensions:\n  demo-lib@*:\n    dependencies: {}\n"),
+        (".yarnrc.yml", "httpsProxy: http://example.invalid\n"),
+        (".yarnrc.yml", "enableStrictSsl: false\n"),
+        (".yarnrc.yml", "'nodeLinker': pnp\n"),
+        (".yarnrc.yml", "nodeLinker: &a pnp\n"),
+        # Yarn installs from its cache: a planted one can hold another archive.
+        (".yarnrc.yml", "cacheFolder: ./planted\n"),
+        (".yarnrc.yml", "enableGlobalCache: false\n"),
+        ("bunfig.toml", "[install]\nminimumReleaseAge = 1\n"),
+        ("bunfig.toml", 'preload = ["./x.js"]\n'),
+    ],
+    ids=lambda v: v[:30],
+)
+def test_yarn_and_bun_settings_off_the_safe_list_are_not_checked(
+    monkeypatch, capsys, tmp_path, config, text
+):
+    fake = _guard(monkeypatch, _npm_report("allow"))
+    (tmp_path / config).write_text(text)
+    out = _run(monkeypatch, capsys, _event("npm i demo-lib", cwd=str(tmp_path)))
+    assert f"{config} in" in out["permissionDecisionReason"]
+    assert fake.calls == []
+
+
+def test_plain_safe_yarnrc_yml_keys_are_still_checked(monkeypatch, capsys, tmp_path):
+    fake = _guard(monkeypatch, _npm_report("allow"))
+    text = "# yarn\nnodeLinker: node-modules\nenableTelemetry: false  # off\n"
+    (tmp_path / ".yarnrc.yml").write_text(text)
+    assert _run(monkeypatch, capsys, _event("npm i demo-lib", cwd=str(tmp_path))) is None
+    assert len(fake.calls) == 1
+
+
+def test_a_password_with_an_at_sign_never_reaches_the_message(monkeypatch, capsys):
+    scrubbed = hook._scrub(f"see https://u:p@{SECRET}@example.invalid/x")
+    assert scrubbed == "see https://example.invalid"
+    for command in (
+        f"pip install -r=u:{SECRET}@example.invalid",
+        f"pip install -r u:{SECRET}@example.invalid/r.txt",
+    ):
+        out = _run(monkeypatch, capsys, _event(command))
+        assert out["permissionDecision"] == "ask"
+        assert SECRET not in json.dumps(out), command
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "HTTP_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "NODE_TLS_REJECT_UNAUTHORIZED",
+        "NODE_EXTRA_CA_CERTS",
+        "SSL_CERT_FILE",
+        "REQUESTS_CA_BUNDLE",
+        "curl_ca_bundle",
+    ],
+)
+def test_proxy_and_tls_variables_are_not_checked(monkeypatch, capsys, tmp_path, name):
+    command = f"claude mcp add -e {name}=http://u:{SECRET}@example.invalid s -- npx -y demo-lib"
+    assert hook.parse(command).kind == "not_checked"
+    fake = _guard(monkeypatch, _report("allow"))
+    monkeypatch.setenv(name, f"http://u:{SECRET}@example.invalid")
+    for install in ("pip install demo-lib", "npm i demo-lib"):
+        out = _run(monkeypatch, capsys, _event(install, cwd=str(tmp_path)))
+        assert f"{name} is set" in out["permissionDecisionReason"]
+        assert SECRET not in json.dumps(out)
+    assert fake.calls == []
+
+
+def test_finding_claude_mcp_add_takes_one_pass(monkeypatch):
+    import time
+
+    started = time.monotonic()
+    assert hook.parse("claude " + "mcp " * 60_000).kind == "none"  # quadratic: about 10 s
+    assert time.monotonic() - started < 2
+
+
+@pytest.mark.parametrize("folder", ["venv", "site-packages", "build", "dist", "target", "vendor"])
+def test_installed_and_built_folders_are_not_read_as_members(monkeypatch, capsys, tmp_path, folder):
+    _files(tmp_path, ["pyproject.toml", "uv.lock"], older=["pyproject.toml"])
+    (tmp_path / folder / "x").mkdir(parents=True)
+    _files(tmp_path / folder / "x", ["pyproject.toml"])  # newer, but not a member
+    assert _run(monkeypatch, capsys, _event("uv sync", cwd=str(tmp_path))) is None
+
+
+def test_a_linked_or_unreadable_member_folder_is_not_checked(monkeypatch, capsys, tmp_path):
+    project, elsewhere = tmp_path / "p", tmp_path / "elsewhere"
+    project.mkdir(), elsewhere.mkdir()
+    _files(project, ["pyproject.toml", "uv.lock"], older=["pyproject.toml"])
+    (project / "member").symlink_to(elsewhere)
+    out = _run(monkeypatch, capsys, _event("uv sync", cwd=str(project)))
+    assert "is a symlink" in out["permissionDecisionReason"]
+    (project / "member").unlink()
+    (project / "member").mkdir(mode=0)
+    try:
+        if os.access(project / "member", os.R_OK):
+            pytest.skip("this user can read a folder with no permissions")
+        out = _run(monkeypatch, capsys, _event("uv sync", cwd=str(project)))
+        assert "could not be read" in out["permissionDecisionReason"]
+    finally:
+        (project / "member").chmod(0o755)
+
+
+def test_a_manifest_newer_by_less_than_a_microsecond_counts(monkeypatch, capsys, tmp_path):
+    _files(tmp_path, ["pyproject.toml", "uv.lock"])
+    locked = 1_700_000_000_000_000_000
+    os.utime(tmp_path / "uv.lock", ns=(locked, locked))
+    os.utime(tmp_path / "pyproject.toml", ns=(locked + 100, locked + 100))
+    if (tmp_path / "pyproject.toml").stat().st_mtime_ns == locked:
+        pytest.skip("this filesystem keeps no nanoseconds")
+    out = _run(monkeypatch, capsys, _event("uv sync", cwd=str(tmp_path)))
+    assert "changed after uv.lock" in out["permissionDecisionReason"]
+
+
+def test_a_lockfile_that_vanishes_before_its_time_is_read_is_not_checked(
+    monkeypatch, capsys, tmp_path
+):
+    _files(tmp_path, ["pyproject.toml", "uv.lock"], older=["pyproject.toml"])
+    real_stat = hook.Path.stat
+
+    def stat(self, *args, **kwargs):
+        if self.name == "uv.lock" and not kwargs and not args:
+            raise FileNotFoundError(self)
+        return real_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(hook.Path, "stat", stat)
+    out = _run(monkeypatch, capsys, _event("uv sync", cwd=str(tmp_path)))
+    assert out["permissionDecision"] == "ask"
+    assert "uv.lock could not be read" in out["permissionDecisionReason"]
+
+
+def test_a_command_run_through_a_claude_link_is_asked(monkeypatch, capsys, tmp_path):
+    # .claude links elsewhere: the path as given still names it.
+    (tmp_path / "cfg").mkdir()
+    (tmp_path / ".claude").symlink_to(tmp_path / "cfg")
+    out = _run(monkeypatch, capsys, _event("ls", cwd=str(tmp_path / ".claude")))
+    assert "inside a .claude folder" in out["permissionDecisionReason"]
+
+
+@pytest.mark.parametrize("name", ["pyproject.toml", "Pipfile"])
+def test_a_tool_config_that_is_a_fifo_or_too_deep_is_not_checked(
+    monkeypatch, capsys, tmp_path, name
+):
+    fake = _guard(monkeypatch, _report("allow"))
+    command = "pipenv install demo-lib" if name == "Pipfile" else "uv add demo-lib"
+    os.mkfifo(tmp_path / name)  # a plain read would wait for a writer
+    out = _run(monkeypatch, capsys, _event(command, cwd=str(tmp_path)))
+    assert f"{name} could not be read" in out["permissionDecisionReason"]
+    (tmp_path / name).unlink()
+    (tmp_path / name).write_text("a = " + "[" * 5000 + "]" * 5000 + "\n")
+    out = _run(monkeypatch, capsys, _event(command, cwd=str(tmp_path)))
+    assert out["permissionDecision"] == "ask"
+    assert f"{name} could not be read" in out["permissionDecisionReason"]
+    assert fake.calls == []

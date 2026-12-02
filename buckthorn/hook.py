@@ -25,7 +25,7 @@ import subprocess
 import sys
 import tempfile
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from packaging.requirements import InvalidRequirement, Requirement
@@ -101,7 +101,8 @@ _UV_KEYS = frozenset(
     {
         "index", "index-url", "extra-index-url", "find-links", "sources", "prerelease",
         "resolution", "exclude-newer", "constraint-dependencies", "override-dependencies",
-        "no-binary", "no-build-isolation-package", "pip",
+        "no-binary", "no-build-isolation-package", "pip", "no-binary-package",
+        "no-build-isolation", "index-strategy", "config-settings", "allow-insecure-host",
     }
 )  # fmt: skip
 # The same for poetry and pdm: [tool.<name>] keys, config files and variables.
@@ -117,12 +118,27 @@ _PYPI_SIMPLE = ("https://pypi.org/simple", "https://pypi.org/simple/")
 _HOME_PIP = (".config/pip/pip.conf", ".pip/pip.conf", "Library/Application Support/pip/pip.conf")
 _HOME_UV = ".config/uv/uv.toml"
 _PIP_KEYS = frozenset(
-    {"index-url", "extra-index-url", "find-links", "no-index", "index", "constraint", "pre"}
+    {
+        "index-url", "extra-index-url", "find-links", "no-index", "index", "constraint", "pre",
+        "no-binary", "only-binary", "prefer-binary", "proxy", "trusted-host", "cert",
+        "config-settings",
+    }
+)  # fmt: skip
+# With XDG_CONFIG_HOME set, pip, uv, bun and pnpm read these below it (as ~/.npmrc).
+_XDG_PIP, _XDG_UV, _XDG_NPM = "pip/pip.conf", "uv/uv.toml", (".bunfig.toml", "pnpm/rc")
+# Variables that send any tool's downloads through a proxy or change which TLS
+# certificates it trusts: set in the hook's environment, an install is not checked.
+_TLS_ENV = re.compile(
+    r"HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|NODE_TLS_REJECT_UNAUTHORIZED|NODE_EXTRA_CA_CERTS"
+    r"|SSL_CERT_FILE|SSL_CERT_DIR|REQUESTS_CA_BUNDLE|CURL_CA_BUNDLE"
 )
 # npm, pnpm, yarn and bun: variables and config files that can set a registry.
 _NPM_ENV = ("NPM_CONFIG_", "PNPM_CONFIG_", "YARN_", "BUN_CONFIG_")
 _NPM_CONFIG = (".npmrc", ".yarnrc", ".yarnrc.yml", "bunfig.toml", ".pnpmfile.cjs")
-_HOME_NPM = (".npmrc", ".yarnrc", ".yarnrc.yml", ".bunfig.toml")
+_HOME_NPM = (
+    ".npmrc", ".yarnrc", ".yarnrc.yml", ".bunfig.toml", ".config/pnpm/rc",
+    "Library/Preferences/pnpm/rc",
+)  # fmt: skip
 # .npmrc and .yarnrc keys that change nothing about which package is fetched; any
 # other key (registry, @scope:registry, tag, before, ...) makes an install not checked.
 _NPMRC_SAFE = frozenset(
@@ -133,18 +149,46 @@ _NPMRC_SAFE = frozenset(
     }
 )  # fmt: skip
 _NPMRC_SAFE_PREFIX = ("init-", "//registry.npmjs.org/:")  # npm init defaults, the npm login
-_YARNRC_YML_KEYS = (b"npmregistryserver", b"npmscopes", b"plugins", b"yarnpath")
+# .yarnrc.yml top-level keys that change nothing about which package is fetched,
+# each written plainly as `key: value`; any other line makes an install not checked.
+_YARNRC_YML_SAFE = frozenset(
+    {
+        "nodeLinker", "enableTelemetry", "compressionLevel",
+        "enableImmutableInstalls", "enableProgressBars", "enableColors", "nmMode",
+        "defaultSemverRangePrefix", "httpTimeout", "networkConcurrency", "enableHardenedMode",
+        "enableScripts", "enableInlineBuilds",
+    }
+)  # fmt: skip
 # `claude mcp add -e` names that can change what an npm launcher fetches or runs,
-# matched case-insensitively, besides mcp_config's list.
+# matched case-insensitively, besides mcp_config's list and _TLS_ENV.
 _MCP_NODE_ENV = re.compile(
     r"(NPM_CONFIG_|PNPM_CONFIG_|YARN_|BUN_CONFIG_).*|NODE_OPTIONS|NODE_PATH|HOME|XDG_CONFIG_HOME"
 )
-# Programs npx -p must not run: the package named must be the program that runs.
+# uvx, uv and pipx options in a claude mcp add launch that change which file is
+# installed or how it is built: guard reads the wheel for this platform.
+_MCP_ARTIFACT_OPTIONS = frozenset(
+    "--no-binary --no-binary-package --no-build-isolation --no-build-isolation-package "
+    "--python-platform -C --config-setting --index-strategy --allow-insecure-host -b "
+    "--build-constraints --no-build --no-build-package --keyring-provider".split()
+)
+# Programs npx -p and uv run must not run: they run code given to them.
 _RUNTIMES = frozenset({"node", "nodejs", "bun", "deno"})
+_INTERPRETERS = frozenset(
+    {"perl", "ruby", "php", "lua", "osascript", "pwsh", "powershell", "awk", "gawk", "tclsh"}
+)
+# An option that gives code inline: -c, -e, -E and combined short flags of python,
+# perl, ruby and node that take no value (-Ic, -Bc, -ne, -pe). Not -Werror.
+_CODE_OPTION = re.compile(r"-[bBdhiIOPqsSuvxnplaw]*[ceE].*|--(eval|exec|command)(=.*)?", re.DOTALL)
+# What separates words inside one argument: `sh -c "pip install x"`, ["pip","install"].
+_ARG_WORDS = re.compile(r"[\s;&|()`$\"',\[\]{}=:]+")
 # The lockfile-age rule reads at most this many manifests below the lockfile's
 # folder, and this many folders; more is not checked.
 MAX_MANIFESTS = 500
 MAX_FOLDERS = 10_000
+# Folders it does not look in: installed packages and build output, not members.
+_NOT_MEMBERS = frozenset(
+    {"node_modules", "venv", "site-packages", "__pycache__", "build", "dist", "target", "vendor"}
+)
 # Flags after `poetry add`, `pdm add` or `pipenv install`, and options with a value.
 _ADD_FLAGS = frozenset({"--dev", "-D", "-d"})
 _ADD_VALUES = ("--group", "-G")
@@ -254,6 +298,7 @@ class Parsed:
     manifest: str = ""
     lock: tuple[str, ...] = ()
     frozen: bool = False
+    venv: str = ""  # pip run by path (.venv/bin/pip): the folder its pip.conf is in
 
 
 def parse(command: str) -> Parsed:
@@ -288,7 +333,10 @@ def parse(command: str) -> Parsed:
     if re.search(r"(?<![\w.-])\.claude(?![\w.-])", folded):
         # rm, mv, ln, git checkout or cd on the folder that holds the hook's settings.
         return Parsed("ask", why="it names a .claude folder, which holds this hook's settings")
-    if any(_could_match_protected(w) for w in re.split(r"[\s;&|<>()`=:]+", folded)):
+    # A POSIX class ([[:alpha:]]) holds a :, which the split below would cut.
+    if re.search(r"\[[^\]\s]*\[:", folded) or any(
+        _could_match_protected(w) for w in re.split(r"[\s;&|<>()`=:]+", folded)
+    ):
         return Parsed(
             "ask", why="it uses a pattern that could match .claude or buckthorn-allow.json"
         )
@@ -303,10 +351,14 @@ def parse(command: str) -> Parsed:
         or (names and _PYTHON.fullmatch(names[0]))
     )
     looked = names if wide else names[:1]
-    # mcp, then add anywhere after it: options can sit between them.
-    mcp_add = (wide or names[:1] == ["claude"]) and any(
-        a == "mcp" and set(names[i + 1 :]) & {"add", "add-json", "add-from-claude-desktop"}
-        for i, a in enumerate(names)
+    # mcp, then add anywhere after it: options can sit between them. After the first
+    # mcp is enough (and one pass, however many times mcp is written).
+    mcp_add = (
+        (wide or names[:1] == ["claude"])
+        and "mcp" in names
+        and bool(
+            set(names[names.index("mcp") + 1 :]) & {"add", "add-json", "add-from-claude-desktop"}
+        )
     )
     if not mcp_add and not any(_INSTALLER.fullmatch(n) for n in looked):
         # In each simple command, expansion anywhere before an install word.
@@ -351,19 +403,30 @@ def parse(command: str) -> Parsed:
                 f"it names Python {version} and Buckthorn runs on {_OWN_PYTHON}, so pip "
                 "may pick another file than the one checked"
             )
-        return _specs(args, tool)
+        parsed = _specs(args, tool)
+        if tool == "pip" and "/" in tokens[0] and parsed.kind == "install":
+            # pip reads pip.conf in its environment's folder: .venv/bin/pip, .venv/pip.conf.
+            parsed = replace(parsed, venv=os.path.dirname(os.path.dirname(tokens[0])) or ".")
+        return parsed
     if (sub and sub[0] in _READ_ONLY) or (sub + args[:1]) in _READ_ONLY_PAIRS:
         return Parsed("none")
     return _not_checked(f"it runs {_words(tokens[: len(tokens) - len(args)])}")
 
 
 def _could_match_protected(word: str) -> bool:
-    """Whether a glob or brace word could match .claude or buckthorn-allow.json: a
-    path part that starts with a dot (not . or ..), or a last part whose fixed text
-    matches buckthorn-allow.json (bu*, *allow*, *.json). ${NAME} is not a brace."""
+    """Whether a glob or brace word (case-folded) could match .claude or
+    buckthorn-allow.json: a dot part that matches .claude (.cl*, .??*, .*; not
+    .github/*), or a last part that matches buckthorn-allow.json (bu*, *allow*,
+    *.json, also in a subfolder: config/*.json) or is only bracket groups ([b]*).
+    Patterns Python reads differently from the shell are asked about unread: a
+    class ([[:alpha:]]) and a range ({a..c}); [^x] is read as [!x]. ${NAME} is not
+    a brace."""
     word = re.sub(r"\$\{[^}]*\}", "$v", word)
     if not re.search(r"[*?[{]", word):
         return False
+    if "[:" in word or re.search(r"\{[^{}]*\.\.[^{}]*\}", word):
+        return True
+    word = word.replace("[^", "[!")
     if word.count("{") > _MAX_BRACES:
         return True
     expansions = _braces(word)
@@ -371,12 +434,15 @@ def _could_match_protected(word: str) -> bool:
         return True
     for expanded in expansions:
         parts = expanded.split("/")
-        if any(p.startswith(".") and p not in (".", "..") for p in parts):
+        if any(p.startswith(".") and fnmatch.fnmatchcase(".claude", p) for p in parts):
             return True
+        last = parts[-1]
         # A bare * also matches it, but only names files that exist: it can delete the
-        # allowlist (stricter), not write a new one, so it stays silent.
-        fixed = re.sub(r"\[[^\]]*\]?|[*?]", "", parts[-1])
-        if fixed and fnmatch.fnmatchcase(ALLOWLIST_NAME, parts[-1].lower()):
+        # allowlist (stricter), not write a new one, so it stays silent. Not ?: twenty
+        # of them name only files as long as the allowlist's name.
+        if re.fullmatch(r"\**", last):
+            continue
+        if not re.sub(r"\[[^\]]*\]?|[*?]", "", last) or fnmatch.fnmatchcase(ALLOWLIST_NAME, last):
             return True
     return False
 
@@ -421,19 +487,21 @@ def _uv(args: list[str]) -> Parsed:
     # the CI lockfile check covers, unless uv locks again first (see _stale_lock).
     plain = not any(a.startswith(_UV_RESOLVES + ("--directory", "--project")) for a in args)
     if args[:1] == ["run"]:
-        # Each word of each argument: `uv run sh -c "pip install x"` runs an installer too.
-        words = [_name(w) for a in args[1:] for w in re.split(r"[\s;&|()`$]+", a) if w]
+        # uv's own options, then the program: an unknown option, -s (--script), or an
+        # interpreter, shell or runtime as the program (it runs code given to it).
+        own = mcp_config._options(args[1:])
+        program = _name(own[1][0]) if own and own[1] else ""
         plain = (
             plain
+            and own is not None
+            and not {"-s", "--script"} & {name for name, _ in own[0]}
+            and not (_PYTHON.fullmatch(program) or program in _RUNTIMES | _WRAPPERS | _INTERPRETERS)
             and not any(
-                a.startswith(_UV_RUN_ADDS)
-                or a.lower().endswith(".py")
-                or "://" in a
-                or a.startswith(("-c", "-e", "--eval"))  # -c'code' too
+                a.startswith(_UV_RUN_ADDS) or a.lower().endswith(".py") or "://" in a
                 for a in args[1:]
             )
+            and not _runs_code(args[1:])
         )
-        plain = plain and not any(_INSTALLER.fullmatch(w) or w in _WRAPPERS for w in words)
     if args[:1] in (["sync"], ["run"]) and plain:
         # Only uv's own options count, not the arguments of the command uv run starts.
         options = []
@@ -446,6 +514,19 @@ def _uv(args: list[str]) -> Parsed:
             "locked", tool="uv", manifest="pyproject.toml", lock=("uv.lock",), frozen=frozen
         )
     return _not_checked(f"it runs {_words(['uv', *args[:1]])}")
+
+
+def _runs_code(args: list[str]) -> bool:
+    """Whether any argument gives code inline (-c, -e, -Ic, --eval) or has an
+    installer or a wrapper as a word: `sh -c "pip install x"`, ["pip","install"]."""
+    for arg in args:
+        if _CODE_OPTION.fullmatch(arg):
+            return True
+        for word in _ARG_WORDS.split(arg):
+            name = _name(word)
+            if word and (_INSTALLER.fullmatch(name) or name in _WRAPPERS):
+                return True
+    return False
 
 
 def _shell_syntax(command: str) -> str | None:
@@ -494,7 +575,7 @@ def _specs(args: list[str], tool: str) -> Parsed:
             if tool in ("pip", "uv") and (option in requirements or arg.startswith("-r")):
                 # -r FILE, -rFILE, --requirement FILE or =FILE. Not -r=FILE: pip reads "=FILE".
                 if arg.startswith("-r="):
-                    return _not_checked(f"{_short(arg)} is read differently by pip and uv")
+                    return _not_checked(f"{_shown(arg)} is read differently by pip and uv")
                 spaced = not (eq if option in requirements else arg[2:])
                 if spaced and rest and rest[0].startswith("-"):
                     return _not_checked(f"{_short(option)} is followed by an option, not a file")
@@ -587,8 +668,9 @@ def _npm_specs(args: list[str], flags: frozenset[str]) -> Parsed:
 def _npx(args: list[str]) -> Parsed:
     """npx [-y|--yes] [-p|--package SPEC]... COMMAND [ARGS]: the -p packages, else the
     first word is the package that runs. What follows it is the command's own. With
-    -p, COMMAND must be named like one of the -p packages (its own program): npx runs
-    any other command (a path, a shell, node, an installer) with them on PATH."""
+    -p, COMMAND must be named exactly like one of the -p packages (its own program)
+    and not be a program on PATH: npx runs any other command (a path, a shell, perl,
+    an installer) with them on PATH. Its arguments must not give code inline."""
     packages: list[str] = []
     rest = list(args)
     while rest and rest[0].startswith("-"):
@@ -607,19 +689,24 @@ def _npx(args: list[str]) -> Parsed:
         provided = set()
         for spec in packages:
             try:
-                provided.add(lock.npm_spec(spec)[0].rsplit("/", 1)[-1].lower())
+                provided.add(lock.npm_spec(spec)[0].rsplit("/", 1)[-1])
             except ValueError:
                 pass  # _npm_specs says why
         program = rest[0]
+        # npx runs a program already on PATH when the package has no such command.
         if (
-            program.lower() not in provided
-            or _name(program) in _WRAPPERS | _RUNTIMES
+            program not in provided
+            or shutil.which(program) is not None
+            or _name(program) in _WRAPPERS | _RUNTIMES | _INTERPRETERS
             or _PYTHON.fullmatch(_name(program))
             or _INSTALLER.fullmatch(_name(program))
         ):
             return _not_checked(
-                "with -p, only a command named like one of the -p packages is checked"
+                "with -p, only a command named exactly like one of the -p packages, and "
+                "not a program on PATH, is checked"
             )
+        if _runs_code(rest[1:]):
+            return _not_checked("with -p, the command is given code or an installer to run")
     return _npm_specs(packages or rest[:1], frozenset())
 
 
@@ -665,7 +752,9 @@ def _mcp_add(args: list[str]) -> Parsed:
         return _not_checked("it names no server command")
     # Names only, upper-cased: npm_config_registry is NPM_CONFIG_REGISTRY to npm.
     if any(
-        mcp_config._RISKY_ENV.fullmatch(n.upper()) or _MCP_NODE_ENV.fullmatch(n.upper())
+        mcp_config._RISKY_ENV.fullmatch(n.upper())
+        or _MCP_NODE_ENV.fullmatch(n.upper())
+        or _TLS_ENV.fullmatch(n.upper())
         for n in env
     ):
         return _not_checked("it sets an environment variable that can change what the server runs")
@@ -680,17 +769,22 @@ def _mcp_add(args: list[str]) -> Parsed:
     if findings or not requirements:
         why = findings[0].message if findings else "names no package"
         return _not_checked(f"the server's launch {why}")
-    for version in _launch_pythons(launch):
-        if version != _OWN_PYTHON:
+    for name, value in _launch_options(launch):
+        if name in _MCP_ARTIFACT_OPTIONS:
             return _not_checked(
-                f"the server's launch asks for Python {_short(version)} and Buckthorn runs on "
+                f"the server's launch sets {name}, which can install another file than the "
+                "one checked"
+            )
+        if name in ("--python", "-p") and value != _OWN_PYTHON:
+            return _not_checked(
+                f"the server's launch asks for Python {_short(value)} and Buckthorn runs on "
                 f"{_OWN_PYTHON}, so another file than the one checked may be installed"
             )
     return _specs([str(r) for r in requirements], "pip" if program == "pipx" else "uv")
 
 
-def _launch_pythons(words: list[str]) -> list[str]:
-    """The --python (-p) values of a uvx, uv or pipx launch, from its own options
+def _launch_options(words: list[str]) -> list[tuple[str, str]]:
+    """The (name, value) options of a uvx, uv or pipx launch, from its own options
     (before and between tool and run), not the server's arguments."""
     found = []
     while True:
@@ -698,7 +792,7 @@ def _launch_pythons(words: list[str]) -> list[str]:
         if parsed is None:
             return found  # mcp_config._launch has already refused an unknown option
         options, words = parsed
-        found += [value for name, value in options if name in ("--python", "-p")]
+        found += options
         if words[:1] not in (["tool"], ["run"]):
             return found
         words = words[1:]
@@ -797,8 +891,12 @@ def _unchecked(parsed: Parsed, environ: dict[str, str]) -> dict | None:
 
 
 def _in_claude_folder(cwd: str) -> bool:
-    """Whether cwd, with links resolved, is in a folder named .claude (any case)."""
-    return ".claude" in (part.lower() for part in Path(os.path.realpath(cwd)).parts)
+    """Whether cwd, as given or with links resolved, is in a folder named .claude
+    (any case). That includes worktrees Claude Code makes in .claude/worktrees."""
+    return any(
+        ".claude" in (part.lower() for part in Path(path).parts)
+        for path in (os.path.normpath(cwd), os.path.realpath(cwd))
+    )
 
 
 def _edit(event: dict, tool: str) -> dict | None:
@@ -919,14 +1017,19 @@ def _requirements(file: str, cwd: Path, project: Path) -> tuple[Path, list[lock.
     """A requirements file named after -r, read with lock's parser: inside the
     project, a regular file with no symlink on the way from cwd, plain lines only.
     _NotChecked otherwise."""
-    shown = _short(file)
+    shown = _shown(file)
     if "://" in file:
         raise _NotChecked("it names a requirements file by URL")
+    if ".." in Path(file).parts:
+        # via/../x: pip follows a link at via first; normpath would drop it unread.
+        raise _NotChecked(f"{shown} has a .. in its path")
     # The path from cwd as written, against the same path with every link resolved:
-    # a symlinked folder on the way (or a .. after one) makes them differ.
-    path = Path(os.path.normpath(os.path.join(os.path.realpath(cwd), file)))
-    real = Path(os.path.realpath(path))
-    if real != path:
+    # a symlinked folder on the way makes them differ. Each folder on the way is
+    # also looked at itself.
+    raw = os.path.join(os.path.realpath(cwd), file)
+    path = Path(os.path.normpath(raw))
+    real = Path(os.path.realpath(raw))
+    if real != path or any(p.is_symlink() for p in (path, *path.parents)):
         raise _NotChecked(f"{shown} is or goes through a symlink")
     root = Path(os.path.realpath(project))
     if real != root and root not in real.parents:
@@ -967,9 +1070,10 @@ def _requirements(file: str, cwd: Path, project: Path) -> tuple[Path, list[lock.
 def _stale_lock(parsed: Parsed, cwd: Path) -> str | None:
     """Why uv sync, uv run or a bare npm install may resolve again, else None: no
     manifest from cwd up, no lockfile beside it, or a manifest changed after it: the
-    one beside it or any below it (workspace members), outside .venv, node_modules
-    and dot-folders. Best effort: it reads file times, so touching the lockfile
-    after an edit defeats it."""
+    one beside it or any below it (workspace members), outside dot-folders and
+    _NOT_MEMBERS. A linked folder or one that cannot be read is not compared, so
+    that is not checked too. Best effort: it reads file times, so touching the
+    lockfile after an edit defeats it."""
     folder = next((f for f in (cwd, *cwd.parents) if (f / parsed.manifest).is_file()), None)
     lockfile = folder and next((folder / n for n in parsed.lock if (folder / n).is_file()), None)
     tail = (
@@ -980,10 +1084,19 @@ def _stale_lock(parsed: Parsed, cwd: Path) -> str | None:
         return f"no {parsed.manifest} was found here, {tail}"
     if lockfile is None:
         return f"{parsed.manifest} has no {parsed.lock[0]} beside it, {tail}"
-    locked_at = lockfile.stat().st_mtime
+    try:
+        locked_at = lockfile.stat().st_mtime_ns
+    except OSError:
+        return f"{lockfile.name} could not be read, {tail}"
     manifests = folders = 0
-    for top, dirs, names in os.walk(folder):  # links to folders are not followed
-        dirs[:] = [d for d in dirs if not d.startswith(".") and d != "node_modules"]
+    errors: list[OSError] = []
+    for top, dirs, names in os.walk(folder, onerror=errors.append):
+        if errors:
+            return f"a folder below {lockfile.name} could not be read, {tail}"
+        dirs[:] = [d for d in dirs if not d.startswith(".") and d not in _NOT_MEMBERS]
+        if any(os.path.islink(os.path.join(top, d)) for d in dirs):
+            # os.walk does not follow it, so a manifest behind it would go unread.
+            return f"a folder below {lockfile.name} is a symlink, {tail}"
         folders += 1
         manifests += parsed.manifest in names
         if folders > MAX_FOLDERS or manifests > MAX_MANIFESTS:
@@ -992,12 +1105,14 @@ def _stale_lock(parsed: Parsed, cwd: Path) -> str | None:
             continue
         path = Path(top) / parsed.manifest
         try:
-            changed = path.stat().st_mtime > locked_at
+            changed = path.stat().st_mtime_ns > locked_at
         except OSError:
             changed = True
         if changed:
             shown = _short(str(path.relative_to(folder)))
             return f"{shown} changed after {lockfile.name}, {tail}"
+    if errors:  # the last folder os.walk tried
+        return f"a folder below {lockfile.name} could not be read, {tail}"
     return None
 
 
@@ -1011,6 +1126,16 @@ def _unchecked_here(
     sources (not for a lockfile install: the lockfile-age rule covers an edit)."""
     folders = _config_folders(cwd, environ)
     home = Path(environ.get("HOME") or Path.home())
+    xdg = environ.get("XDG_CONFIG_HOME")
+
+    def user_configs(in_home: tuple[str, ...], in_xdg: tuple[str, ...]) -> list[tuple[Path, str]]:
+        """(path, as shown) of the user's own config files."""
+        found = [(home / c, f"~/{c}") for c in in_home]
+        return found + [(Path(xdg) / c, f"$XDG_CONFIG_HOME/{c}") for c in in_xdg if xdg]
+
+    for name in sorted(environ):
+        if _TLS_ENV.fullmatch(name.upper()):
+            return f"{name} is set, so downloads may not come from where guard read them"
     if parsed.tool == "npm":
         for name in sorted(environ):
             if name.upper().startswith(_NPM_ENV):
@@ -1020,9 +1145,9 @@ def _unchecked_here(
                 if os.path.lexists(folder / config) and _npm_config_redirects(folder / config):
                     where = _short(str(folder))
                     return f"{config} in {where} may set a registry or change what is installed"
-        for config in _HOME_NPM:
-            if os.path.lexists(home / config) and _npm_config_redirects(home / config):
-                return f"~/{config} may set a registry or change what is installed"
+        for path, shown in user_configs(_HOME_NPM, _XDG_NPM):
+            if os.path.lexists(path) and _npm_config_redirects(path):
+                return f"{shown} may set a registry or change what is installed"
         return None
     for name in sorted(environ):
         risky = name.startswith(("PIP_", "UV_")) and not (
@@ -1040,11 +1165,22 @@ def _unchecked_here(
         if manifest_keys and parsed.tool == "pipenv":
             if why := _pipfile_sources(folder / "Pipfile"):
                 return why
-    for config in _HOME_PIP:
-        if os.path.lexists(home / config) and _pip_conf_redirects(home / config):
-            return f"~/{config} may set a package index"
-    if os.path.lexists(home / _HOME_UV) and _uv_toml_redirects(home / _HOME_UV):
-        return f"~/{_HOME_UV} may set a package index"
+    pip_configs = user_configs(_HOME_PIP, (_XDG_PIP,))
+    if parsed.tool == "pip":
+        # pip also reads pip.conf in the environment it runs in.
+        if environ.get("VIRTUAL_ENV"):
+            pip_configs.append((Path(environ["VIRTUAL_ENV"]) / "pip.conf", "$VIRTUAL_ENV/pip.conf"))
+        if parsed.venv:
+            # ~/venv/bin/pip: the shell expands ~ (as HOME here); ~user is read as written.
+            venv = parsed.venv
+            venv = str(home) + venv[1:] if venv == "~" or venv.startswith("~/") else venv
+            pip_configs.append((cwd / venv / "pip.conf", f"{_short(parsed.venv)}/pip.conf"))
+    for path, shown in pip_configs:
+        if os.path.lexists(path) and _pip_conf_redirects(path):
+            return f"{shown} may set a package index"
+    for path, shown in user_configs((_HOME_UV,), (_XDG_UV,)):
+        if os.path.lexists(path) and _uv_toml_redirects(path):
+            return f"{shown} may set a package index"
     return None
 
 
@@ -1074,21 +1210,34 @@ def _read_config(path: Path) -> bytes | None:
 
 def _npm_config_redirects(path: Path) -> bool:
     """Whether an npm, yarn, pnpm or bun config file can send an install elsewhere or
-    change which version it picks, or cannot be read. .npmrc and .yarnrc: any key not
-    on a short safe-list. .yarnrc.yml: a registry, scopes, plugins or another yarn.
-    bunfig.toml: [install] registry or scopes. .pnpmfile.cjs: always (it is code)."""
+    change which version it picks, or cannot be read. .npmrc, .yarnrc and pnpm's rc:
+    any key not on a short safe-list. .yarnrc.yml: any line but a plain top-level
+    `key: value` with a key on its safe-list. bunfig.toml: [install] registry, scopes
+    or minimumReleaseAge, or a top-level preload. .pnpmfile.cjs: always (it is code)."""
     data = _read_config(path)
     if data is None or path.name == ".pnpmfile.cjs":
         return True
-    if path.name == ".yarnrc.yml":
-        return any(key in data.lower() for key in _YARNRC_YML_KEYS)
     try:
         text = data.decode("utf-8")
         if path.name.endswith("bunfig.toml"):
-            install = tomllib.loads(text).get("install", {})
-            return not isinstance(install, dict) or bool({"registry", "scopes"} & set(install))
+            document = tomllib.loads(text)
+            install = document.get("install", {})
+            return (
+                "preload" in document
+                or not isinstance(install, dict)
+                or bool({"registry", "scopes", "minimumReleaseAge"} & set(install))
+            )
     except (ValueError, RecursionError):  # not UTF-8, not TOML
         return True
+    if path.name == ".yarnrc.yml":
+        for line in text.splitlines():
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            # No nesting, quoting, escapes, anchors or tags: a key read as written.
+            match = re.fullmatch(r"([A-Za-z]+):[ \t]+[\w./~+-]+[ \t]*(#.*)?", line)
+            if not match or match.group(1) not in _YARNRC_YML_SAFE:
+                return True
+        return False
     for line in text.splitlines():
         line = line.strip()
         if not line or line.startswith(("#", ";")):
@@ -1134,10 +1283,12 @@ def _tool_settings(path: Path, tool: str) -> str | None:
     keys = _TOOL_KEYS.get(tool)
     if not keys or not os.path.lexists(path):
         return None
+    data = _read_config(path)
+    if data is None:
+        return "pyproject.toml could not be read"
     try:
-        with path.open("rb") as fh:
-            document = tomllib.load(fh)
-    except (OSError, ValueError):  # TOMLDecodeError and UnicodeDecodeError are ValueErrors
+        document = tomllib.loads(data.decode("utf-8"))
+    except (ValueError, RecursionError):  # TOMLDecodeError and UnicodeDecodeError are ValueErrors
         return "pyproject.toml could not be read"
     section = document.get("tool")
     table = section.get(tool) if isinstance(section, dict) else None
@@ -1156,10 +1307,12 @@ def _pipfile_sources(path: Path) -> str | None:
     """Why a Pipfile can send pipenv elsewhere than PyPI, else None."""
     if not os.path.lexists(path):
         return None
+    data = _read_config(path)
+    if data is None:
+        return "Pipfile could not be read"
     try:
-        with path.open("rb") as fh:
-            sources = tomllib.load(fh).get("source", [])
-    except (OSError, ValueError):
+        sources = tomllib.loads(data.decode("utf-8")).get("source", [])
+    except (ValueError, RecursionError):
         return "Pipfile could not be read"
     if not isinstance(sources, list) or any(
         not isinstance(s, dict) or s.get("url") not in _PYPI_SIMPLE for s in sources
@@ -1306,7 +1459,8 @@ def _decision(decision: str, reason: str) -> dict:
 def _scrub(text: str) -> str:
     """Every URL cut to its scheme and host, so no credential or token in a URL in a
     command, a file name or guard's report reaches the message."""
-    return re.sub(r"([A-Za-z][A-Za-z0-9+.-]*://)(?:[^/\s@]*@)?([^/\s:?#@]*)\S*", r"\1\2", text)
+    # The user part runs to the last @ before the path: a password can hold an @.
+    return re.sub(r"([A-Za-z][A-Za-z0-9+.-]*://)(?:[^/\s]*@)?([^/\s:?#@]*)\S*", r"\1\2", text)
 
 
 def _shown(arg: str) -> str:

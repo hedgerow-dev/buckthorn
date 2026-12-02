@@ -66,6 +66,37 @@
   `BUCKTHORN_HOOK_UNCHECKED` says. The edit entry reads `NotebookEdit` by
   `notebook_path` and expands `~`. Messages show a URL only as scheme and
   host.
+- Hook hardening from a second security review. Now not checked: a `-r`
+  path with `..` in it (a link before the `..` could hide where pip reads);
+  `npx -p` when the command is already on `PATH`, is not named exactly like
+  a `-p` package, or is given inline code or an installer word; `uv run`
+  with `-s`, an unknown uv option, combined code flags (`-Ic`, `-Bc`), an
+  installer word inside quotes, commas or brackets, or an interpreter,
+  shell or runtime as the program (`uv run python -m pytest` included); a
+  `claude mcp add` uvx, uv or pipx launch with `--no-binary`,
+  `--python-platform`, `-C`, `--index-strategy` and similar options; a proxy
+  or TLS variable (`HTTPS_PROXY`, `SSL_CERT_FILE`,
+  `NODE_TLS_REJECT_UNAUTHORIZED` and the like) in `claude mcp add -e` or in
+  the hook's own environment; `$VIRTUAL_ENV/pip.conf`, the `pip.conf` of a
+  `.venv/bin/pip`, and pip, uv, bun and pnpm config under
+  `$XDG_CONFIG_HOME`; more pip.conf and uv.toml keys; a `.yarnrc.yml` line
+  off a short safe-list; bunfig `minimumReleaseAge` and `preload`; a
+  symlinked or unreadable folder below the lockfile. A `pyproject.toml` or
+  `Pipfile` that is a FIFO or nested too deeply is now not checked rather
+  than hanging or denying. Glob patterns: `[^x]`, `[[:class:]]`, `{a..c}`
+  and names made only of brackets or `?` are asked about, while `.github/*`,
+  `.pytest_cache/*` and `jq '.items[0]'` no longer are. The lockfile-age
+  rule skips `venv`, `site-packages`, `__pycache__`, `build`, `dist`,
+  `target` and `vendor`, and compares times to the nanosecond. A command
+  whose working directory is under `.claude` as given (not only with links
+  resolved) is asked about. A URL password with an `@` in it no longer
+  leaks into a message, and neither does a `-r` value with a credential.
+  `claude mcp` detection is now linear in the command's length.
+- `guard`: a PyPI package named in more than one way in one call (as a
+  spec and through another spec's extras, or through two specs' extras) is
+  not_verified: pip joins the constraints.
+- `check`: a continued requirements line loses only its one trailing
+  backslash, as pip does.
 - `check`: a requirements line with a `--hash` other than sha256 (sha384,
   sha512) is now not_verified even when it also has a sha256: pip accepts
   any of them, so checking the sha256 file alone was not enough. A comment

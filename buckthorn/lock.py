@@ -112,7 +112,9 @@ def requirement_lines(text: str) -> list[str]:
     pending: list[str] = []
     for raw in text.splitlines():
         if raw.endswith("\\") and not _COMMENT.search(raw):
-            pending.append(raw.strip("\\"))
+            # Only the continuation backslash. pip strips every backslash at either end;
+            # one left here makes the line fail to parse, which is the stricter way.
+            pending.append(raw[:-1])
             continue
         joined.append("".join(pending) + (" " + raw if pending and _COMMENT.search(raw) else raw))
         pending = []
