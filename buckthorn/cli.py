@@ -24,7 +24,7 @@ from datetime import UTC, datetime
 from importlib.metadata import version
 from pathlib import Path
 
-from buckthorn import hf, lock, mcp_config
+from buckthorn import hf, init, lock, mcp_config
 from buckthorn.env import scan_env
 from buckthorn.findings import COVERAGE_RULE_IDS, Finding, Result, Severity, new_findings
 from buckthorn.scan import CALL_TIME, SCAN_SUFFIXES, scan_artifact, split_artifact_name
@@ -176,7 +176,27 @@ def main(argv: list[str] | None = None) -> int:
             "else the nearest folder up with a .git, else here)",
         )
         p.add_argument("--dry-run", action="store_true", help="show the change, write nothing")
+    setup = sub.add_parser(
+        "init",
+        help="turn on the GitHub Action (and an existing pre-commit config) for a repo's lockfiles",
+        description="Write .github/workflows/buckthorn.yml to run the Buckthorn Action on each "
+        "lockfile it reads, and add the hook to an existing .pre-commit-config.yaml.",
+        epilog="exit codes: 0 set up or already set up, 1 the workflow file differs from "
+        "what init writes and --force was not given (nothing written), 2 bad input, no "
+        "supported lockfile, or a symlink in the way. An existing pre-commit hook's rev "
+        "is updated in place.",
+    )
+    setup.add_argument(
+        "path", type=Path, nargs="?", default=Path("."), help="the repo root (default: here)"
+    )
+    setup.add_argument("--force", action="store_true", help="replace a workflow that differs")
+    setup.add_argument("--dry-run", action="store_true", help="show the changes, write nothing")
+    setup.add_argument(
+        "--branch", help="default branch for the push trigger (default: origin's HEAD, else main)"
+    )
     args = parser.parse_args(argv)
+    if args.command == "init":
+        return init.run(args.path, force=args.force, dry_run=args.dry_run, branch=args.branch)
     if args.command == "guard":
         return _guard(args)
     if args.command == "hook":

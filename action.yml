@@ -37,6 +37,13 @@ inputs:
       that fails the build, like a finding.
     required: false
     default: "false"
+  cache:
+    description: >-
+      Set to "true" to keep downloaded artifacts between runs with
+      actions/cache. Only the download is saved: each cached file is checked
+      against the lockfile's hash and scanned again on every run.
+    required: false
+    default: "false"
   output:
     description: Path for the SARIF report.
     required: false
@@ -94,10 +101,24 @@ runs:
         python -m pip install --require-hashes --no-deps -r "$GITHUB_ACTION_PATH/action-requirements.txt"
         python -m pip install --no-deps --no-build-isolation "$GITHUB_ACTION_PATH"
 
+    # Saves downloads only. Every cached file is hash-checked against the
+    # lockfile on each read and scanned again: no verdict is ever cached.
+    - name: Restore downloaded artifacts
+      if: ${{ inputs.cache == 'true' && hashFiles(inputs.lockfile) != '' }}
+      uses: actions/cache@d4323d4df104b026a6aa633fdb11d772146be0bf # v4.2.2
+      with:
+        # A folder per lockfile content, so two checks in one job never mix.
+        path: ${{ runner.temp }}/buckthorn-cache/${{ hashFiles(inputs.lockfile) }}
+        # One entry per lockfile content and everything that picks the files
+        # fetched (runner, Python, all-files), with no fallback to an older
+        # one, so a cache never carries every artifact ever fetched.
+        key: buckthorn-${{ runner.os }}-${{ runner.arch }}-all-files-${{ inputs.all-files }}-py-${{ inputs.python-version }}-${{ hashFiles('.python-version') }}-${{ hashFiles(inputs.lockfile) }}
+
     - name: Check the lockfile
       id: check
       shell: bash
       env:
+        CACHE_DIR: ${{ inputs.cache == 'true' && hashFiles(inputs.lockfile) != '' && format('{0}/buckthorn-cache/{1}', runner.temp, hashFiles(inputs.lockfile)) || '' }}
         LOCKFILE: ${{ inputs.lockfile }}
         ALLOWLIST: ${{ inputs.allowlist }}
         ALL_FILES: ${{ inputs.all-files }}
@@ -112,7 +133,7 @@ runs:
         if [ -n "$RECEIPT" ]; then
           rm -f -- "$RECEIPT"
         fi
-        args=(check "$LOCKFILE" --format sarif --output "$OUTPUT")
+        args=(check --format sarif --output "$OUTPUT")
         if [ -n "$RECEIPT" ]; then
           args+=(--receipt "$RECEIPT")
         fi
@@ -122,9 +143,14 @@ runs:
         if [ "$ALL_FILES" = "true" ]; then
           args+=(--all-files)
         fi
+        if [ -n "$CACHE_DIR" ]; then
+          args+=(--cache-dir "$CACHE_DIR")
+        fi
         if [ "$ALLOW_NOT_VERIFIED" = "true" ]; then
           args+=(--allow-not-verified)
         fi
+        # Last, after --: a lockfile path starting with - is never read as an option.
+        args+=(-- "$LOCKFILE")
         buckthorn "${args[@]}"
 
     # The same signing steps as Hayward's action. actions/attest builds and signs
