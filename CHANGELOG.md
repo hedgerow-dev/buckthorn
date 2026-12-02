@@ -139,6 +139,24 @@
   command built from properties count as fetching (`BKT-NUGET-BUILD-002`).
   Native AOT's `Microsoft.DotNet.ILCompiler` and `Sentry` drop from high to
   medium: they still run commands at build.
+- `check` hardening:
+  - Runs sharing a `--cache-dir` no longer race: each write goes through its
+    own temp file, renamed into place.
+  - A cache hash folder or file that is a link, or on Windows a junction, is
+    not read or written through: the artifact is `not_verified`. The cache
+    folder itself may still be a link. On Linux and macOS the hash folder is
+    opened once and the file is checked and written through that handle, so
+    swapping the folder for a link after the check does not redirect them.
+  - A cached file over the download limit is fetched again, not read.
+  - A cache entry that cannot be written (a folder or file in the way) is
+    `not_verified`, not a crash.
+  - A lockfile or `--allowlist` over 64 MiB, a FIFO, device or folder, or a
+    file that cannot be read, is an input error (exit 2).
+  - On Windows, files are read in binary mode, so a Ctrl-Z byte no longer
+    ends a lockfile early.
+  - A bundled npm package is only taken from its parent's tarball when that
+    tarball was hash-checked in this run, still matches, and has at most
+    50,000 members.
 
 ## 0.3.0
 

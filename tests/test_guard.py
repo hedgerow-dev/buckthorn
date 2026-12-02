@@ -349,12 +349,31 @@ def test_an_unexpected_os_error_is_exit_2_with_json(make_wheel, tmp_path, monkey
     not_a_dir = tmp_path / "cache"
     not_a_dir.write_text("")
     args = ["guard", "--json", "--cache-dir", str(not_a_dir), "example-pkg==1.0"]
+
+    def broken(*_args, **_kwargs):
+        raise PermissionError("unreadable")
+
+    monkeypatch.setattr(guard, "run", broken)
     assert main(args) == 2
     captured = capsys.readouterr()
     assert captured.err.startswith("buckthorn: ")
     report = json.loads(captured.out)
     assert report["schema_version"] == 1
     assert report["error"]
+
+
+def test_a_cache_dir_that_is_a_file_is_a_gap_that_blocks(make_wheel, tmp_path, monkeypatch, capsys):
+    # The cache cannot be written: the release is not verified, so it blocks (exit 1), never allows.
+    pypi = FakePyPI()
+    pypi.add("example-pkg", "1.0", WHEEL, make_wheel({"example_pkg/a.py": ""}, WHEEL).read_bytes())
+    monkeypatch.setattr(lock, "fetch_url", pypi)
+    not_a_dir = tmp_path / "cache"
+    not_a_dir.write_text("")
+    args = ["guard", "--json", "--cache-dir", str(not_a_dir), "example-pkg==1.0"]
+    assert main(args) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["decision"] == "block"
+    assert "could not store cache entry" in report["reason"]
 
 
 @pytest.mark.parametrize(

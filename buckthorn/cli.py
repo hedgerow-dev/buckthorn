@@ -390,7 +390,7 @@ def _load_allowlist(path: Path) -> list[dict[str, str]]:
     """Entries of {"allow": [...]}: rule and package required, file and version optional,
     and a reason always. Coverage gaps cannot be allowed: they mean nothing was read."""
     try:
-        entries = json.loads(path.read_text(encoding="utf-8"))["allow"]
+        entries = json.loads(lock.read_lockfile_text(path))["allow"]
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise InputError(f"allowlist {path}: {exc}") from exc
     if not isinstance(entries, list):
@@ -556,12 +556,12 @@ def _check_lockfile(
         # A lockfile by name is never read as an MCP config: an "mcpServers" key
         # added to one must not turn it into an empty config that passes.
         is_lock = path.name in lock.NPM_LOCKFILES + lock.NUGET_LOCKFILES
-        servers = None if is_lock else mcp_config.servers(path.read_text(encoding="utf-8"))
+        servers = None if is_lock else mcp_config.servers(lock.read_lockfile_text(path))
         if servers is not None:
             results = mcp_config.check(servers, cache_dir=cache_dir, progress=progress)
         else:
             results = lock.check(path, cache_dir=cache_dir, all_files=all_files, progress=progress)
-    except (ValueError, UnicodeDecodeError) as exc:  # unknown name, or TOML that will not parse
+    except (ValueError, OSError) as exc:  # unknown name, TOML that will not parse, unreadable
         raise InputError(f"{path}: {exc}") from exc
     for result in results:
         result.source = str(path)

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import contextlib
 import functools
 import hashlib
 import io
@@ -19,10 +20,13 @@ import json
 import os
 import platform
 import re
+import secrets
+import stat
 import struct
 import sys
 import tarfile
 import tempfile
+import time
 import tomllib
 import urllib.error
 import urllib.parse
@@ -39,10 +43,11 @@ from packaging.version import Version
 
 from buckthorn import nuget
 from buckthorn.findings import Finding, Result, Severity
-from buckthorn.scan import ARTIFACT_SUFFIXES, MAX_TOTAL_BYTES, scan_artifact
+from buckthorn.scan import ARTIFACT_SUFFIXES, MAX_MEMBERS, MAX_TOTAL_BYTES, scan_artifact
 
 MAX_DOWNLOAD_BYTES = MAX_TOTAL_BYTES
 MAX_INDEX_BYTES = 16 * 1024 * 1024
+MAX_LOCKFILE_BYTES = 64 * 1024 * 1024
 _ALLOWED_HOSTS = frozenset({"pypi.org", "files.pythonhosted.org"})
 _NPM_HOSTS = frozenset({"registry.npmjs.org"})
 NPM_LOCKFILES = ("package-lock.json", "npm-shrinkwrap.json")
@@ -55,6 +60,7 @@ _PYPI_REGISTRY = "https://pypi.org/simple"
 # Artifact file names are used as the last part of a cache path, so they must be plain.
 _SAFE_FILENAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
+_LINKED = "cache entry is a link, not used"
 
 Fetch = Callable[[str, int], bytes]
 
@@ -86,7 +92,7 @@ class Pin:
 
 def parse(path: Path) -> list[Pin]:
     """Pins from a requirements file, uv.lock or poetry.lock. ValueError for anything else."""
-    text = path.read_text(encoding="utf-8")
+    text = read_lockfile_text(path)
     if path.name in ("uv.lock", "poetry.lock"):
         try:
             data = tomllib.loads(text)
@@ -382,12 +388,15 @@ def _fetch_and_scan(
     # The cache is keyed by the pinned hash and re-checked on every read, so a
     # tampered entry is fetched again rather than trusted.
     target = cache / sha / filename
-    cached = target.is_file() and not target.is_symlink()
-    if not (cached and _digest(algorithm, target.read_bytes()) == sha):
+    gap_sha = sha if algorithm == "sha256" else ""
+    if _linked(target):
+        return _gap(label, gap_sha, _LINKED)
+    data = _read_cached(target)  # None if not cached, or too large to be: fetched again
+    if data is None or _digest(algorithm, data) != sha:
         try:
             data = fetch(url, MAX_DOWNLOAD_BYTES)
         except FetchError as exc:
-            return _gap(label, sha if algorithm == "sha256" else "", f"could not fetch: {exc}")
+            return _gap(label, gap_sha, f"could not fetch: {exc}")
         actual = _digest(algorithm, data)
         if not actual:
             message = "not a package NuGet would read, so its content hash is unknown"
@@ -397,19 +406,168 @@ def _fetch_and_scan(
             message = f"downloaded file's {kind} is {actual}, the lockfile pins {sha}"
             finding = Finding("BKT-LOCK-001", message, Severity.HIGH, url)
             return Result(label, hashlib.sha256(data).hexdigest(), [finding])
-        _store(target, data)
-    data_sha256 = sha if algorithm == "sha256" else hashlib.sha256(target.read_bytes()).hexdigest()
+        try:
+            _store(target, data)
+        except FetchError as exc:
+            return _gap(label, gap_sha, str(exc))
+    data_sha256 = sha if algorithm == "sha256" else hashlib.sha256(data).hexdigest()
     return Result(label, data_sha256, scan_artifact(target))
 
 
+def _linked(target: Path) -> bool:
+    """Whether the hash folder or the file in it is a link. Only these two are
+    made by buckthorn; the cache folder itself may be a link to another disk."""
+    return _is_link(target.parent) or _is_link(target)
+
+
+def _is_link(path: Path) -> bool:
+    """A symlink, or on Windows a junction or mount point, which is_symlink misses."""
+    if path.is_symlink():
+        return True
+    isjunction = getattr(os.path, "isjunction", None)  # Python 3.12+
+    if isjunction is not None:
+        return isjunction(path)
+    try:
+        tag = getattr(os.lstat(path), "st_reparse_tag", 0)
+    except OSError:
+        return False
+    return tag in (0xA000000C, 0xA0000003)  # IO_REPARSE_TAG_SYMLINK, _MOUNT_POINT (Windows)
+
+
+# Where the hash folder can be opened once, without following a link, and the file
+# in it read and written through that handle: a folder swapped for a link after the
+# check is then never used. Elsewhere (Windows) paths are used, checked by _linked.
+_DIR_FD = (
+    os.open in os.supports_dir_fd
+    and os.rename in os.supports_dir_fd  # os.replace shares its dir_fd support
+    and os.unlink in os.supports_dir_fd
+    and hasattr(os, "O_DIRECTORY")
+    and hasattr(os, "O_NOFOLLOW")
+)
+_WINDOWS = os.name == "nt"
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_BINARY = getattr(os, "O_BINARY", 0)  # Windows: no text mode, where 0x1A ends a read
+
+
+def _open_hash_folder(target: Path) -> int | None:
+    """An fd of target's hash folder, opened without following a link; None without _DIR_FD."""
+    if not _DIR_FD:
+        return None
+    return os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY | _NOFOLLOW)
+
+
+def _read_cached(target: Path) -> bytes | None:
+    """target's bytes if it is a regular file of at most MAX_DOWNLOAD_BYTES, not
+    reached through a link; None otherwise."""
+    try:
+        folder = _open_hash_folder(target)
+        try:
+            name = Path(target.name) if folder is not None else target
+            return _read_capped(name, MAX_DOWNLOAD_BYTES, _NOFOLLOW, dir_fd=folder)
+        finally:
+            if folder is not None:
+                os.close(folder)
+    except (OSError, ValueError):
+        return None
+
+
 def _store(target: Path, data: bytes) -> None:
-    target.parent.mkdir(parents=True, exist_ok=True)
-    # Write beside it and rename over it: a link planted at target is replaced,
-    # never written through.
-    partial = target.with_name(f".{target.name}.partial")
-    partial.unlink(missing_ok=True)
-    partial.write_bytes(data)
-    os.replace(partial, target)
+    """Write data to target through a temp file of its own beside it, renamed over
+    target, so runs sharing a cache never touch each other's temp files.
+    FetchError if the hash folder or target is a link, or it cannot be written."""
+    if _linked(target):
+        raise FetchError(_LINKED)
+    try:
+        target.parent.parent.mkdir(parents=True, exist_ok=True)
+        with contextlib.suppress(FileExistsError):
+            target.parent.mkdir()
+        if _linked(target):
+            raise FetchError(_LINKED)
+        folder = _open_hash_folder(target)
+        try:
+            _write_beside(target, data, folder)
+        finally:
+            if folder is not None:
+                os.close(folder)
+    except OSError as exc:
+        raise FetchError(f"could not store cache entry: {exc}") from exc
+
+
+def _write_beside(target: Path, data: bytes, folder: int | None) -> None:
+    """_store's write: names are relative to folder if there is one, else full paths."""
+    prefix = "" if folder is not None else f"{target.parent}{os.sep}"
+    partial = f"{prefix}.{target.name}.{secrets.token_hex(8)}.partial"
+    final = f"{prefix}{target.name}"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW | _BINARY
+    fd = os.open(partial, flags, 0o600, dir_fd=folder)
+    try:
+        try:
+            file = os.fdopen(fd, "wb")
+        except BaseException:
+            os.close(fd)
+            raise
+        with file:
+            file.write(data)
+            file.flush()
+            os.fsync(file.fileno())
+        for attempt in range(5):
+            try:
+                os.replace(partial, final, src_dir_fd=folder, dst_dir_fd=folder)
+                return
+            except PermissionError:
+                if not _WINDOWS:
+                    raise
+                time.sleep(0.05 * (attempt + 1))  # another run has target open: wait
+        # Still refused: fine if another run already stored these same bytes.
+        try:
+            same = _read_capped(Path(final), len(data), _NOFOLLOW, dir_fd=folder) == data
+        except (OSError, ValueError):
+            same = False
+        if not same:
+            raise FetchError("could not store cache entry: it is in use")
+        with contextlib.suppress(OSError):
+            os.unlink(partial, dir_fd=folder)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(partial, dir_fd=folder)
+        raise
+
+
+def read_lockfile(path: Path) -> bytes:
+    """A lockfile's bytes. ValueError for a FIFO or device, or a file over
+    MAX_LOCKFILE_BYTES."""
+    return _read_capped(path, MAX_LOCKFILE_BYTES)
+
+
+def read_lockfile_text(path: Path) -> str:
+    """read_lockfile as UTF-8 text, line endings made \\n as Path.read_text does."""
+    text = read_lockfile(path).decode("utf-8")
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _read_capped(path: Path, limit: int, flags: int = 0, dir_fd: int | None = None) -> bytes:
+    """A regular file of at most limit bytes. ValueError otherwise: a FIFO or
+    device is opened without blocking and not read; a larger file is read only
+    to limit + 1, so one that grows after the size check is still caught."""
+    nonblock = getattr(os, "O_NONBLOCK", None)
+    if nonblock is None and not stat.S_ISREG(os.stat(path, dir_fd=dir_fd).st_mode):
+        raise ValueError("not a regular file, not read")  # opening it could block here
+    fd = os.open(path, os.O_RDONLY | (nonblock or 0) | _BINARY | flags, dir_fd=dir_fd)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("not a regular file, not read")
+        if info.st_size > limit:
+            raise ValueError(f"larger than {limit} bytes, not read")
+        file = os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+    with file:
+        data = file.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError(f"larger than {limit} bytes, not read")
+    return data
 
 
 def _digest(algorithm: str, data: bytes) -> str:
@@ -436,7 +594,7 @@ def _check_npm(
     this machine (its os or cpu field) is skipped unless all_files.
     """
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(read_lockfile_text(path))
     except RecursionError:
         raise ValueError("JSON nested too deeply to parse") from None
     packages = data.get("packages") if isinstance(data, dict) else None
@@ -445,7 +603,9 @@ def _check_npm(
         return [_gap(path.name, "", message)]
     results: list[Result] = []
     seen: set[str] = set()
+    verified: set[str] = set()  # sha512s fetched or read from the cache and hash-checked
     fetched_at: dict[str, Path] = {}  # lock key -> its hash-checked tarball in the cache
+    listed: dict[Path, frozenset[str]] = {}  # this run's tarball listings
     off_platform: set[str] = set()  # lock keys npm skips here, and so their nested ones
     here = _npm_platform()
     with tempfile.TemporaryDirectory(prefix="buckthorn-") as tmp:
@@ -460,7 +620,7 @@ def _check_npm(
             if any(p in off_platform for p in parents):
                 continue  # nested in a package npm does not install here
             bundle_shape = not entry.get("resolved") and not entry.get("integrity")
-            if bundle_shape and _bundled_in(key, parents, fetched_at):
+            if bundle_shape and _bundled_in(key, parents, fetched_at, listed):
                 continue  # shipped inside a parent tarball that was read
             name = str(entry.get("name") or key.rsplit("node_modules/", 1)[-1])
             version = str(entry.get("version", ""))
@@ -503,9 +663,11 @@ def _check_npm(
                 result = _fetch_and_scan(filename, sha512, str(url), fetch, cache, "sha512", label)
                 results.append(result)
                 seen.add(sha512)
-            target = cache / sha512 / filename
-            if target.is_file():
-                fetched_at[key] = target
+                unchecked = {"BKT-LOCK-001", "BKT-LOCK-002"}
+                if not any(f.rule_id in unchecked for f in result.findings):
+                    verified.add(sha512)
+            if sha512 in verified:
+                fetched_at[key] = cache / sha512 / filename
     return results
 
 
@@ -571,7 +733,9 @@ def scan_npm_release(
         return version, _fetch_and_scan(fetched[2], sha, str(url), fetch, cache, algorithm, label)
 
 
-def _bundled_in(key: str, parents: list[str], fetched_at: dict[str, Path]) -> bool:
+def _bundled_in(
+    key: str, parents: list[str], fetched_at: dict[str, Path], listed: dict[Path, frozenset[str]]
+) -> bool:
     """Whether the nearest parent read so far ships this package in its own tarball.
 
     npm works bundling out from the parent's tarball, so a lockfile flag is not
@@ -580,17 +744,29 @@ def _bundled_in(key: str, parents: list[str], fetched_at: dict[str, Path]) -> bo
     parent = next((p for p in reversed(parents) if p in fetched_at), None)
     if parent is None:
         return False
-    return key[len(parent) + 1 :] + "/package.json" in _tar_paths(fetched_at[parent])
+    path = fetched_at[parent]
+    if path not in listed:
+        listed[path] = _tar_paths(path)
+    return key[len(parent) + 1 :] + "/package.json" in listed[path]
 
 
-@functools.lru_cache(maxsize=64)
 def _tar_paths(path: Path) -> frozenset[str]:
-    """Member paths of a tarball below its top folder; empty if it cannot be listed."""
+    """Member paths of a cached tarball below its top folder. Empty if it cannot
+    be listed, no longer matches the sha512 its folder is named for, or has more
+    than MAX_MEMBERS members: then nothing is taken as bundled."""
+    data = _read_cached(path)
+    if data is None or hashlib.sha512(data).hexdigest() != path.parent.name:
+        return frozenset()
+    names: set[str] = set()
     try:
-        with tarfile.open(path, "r:gz") as tf:
-            return frozenset(n.split("/", 1)[-1] for n in tf.getnames())
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tf:
+            for count, member in enumerate(tf, 1):
+                if count > MAX_MEMBERS:
+                    return frozenset()
+                names.add(member.name.split("/", 1)[-1])
     except (tarfile.TarError, OSError, EOFError):
         return frozenset()
+    return frozenset(names)
 
 
 _NPM_NAME = re.compile(r"^(@[a-z0-9][a-z0-9._~-]*/)?[a-z0-9][a-z0-9._~-]*$", re.IGNORECASE)
@@ -675,7 +851,7 @@ def _check_nuget(
     file says which feed a package came from, so nuget.org is assumed. A
     packages.config entry pins no hash: what nuget.org serves now is scanned.
     """
-    data = path.read_bytes()
+    data = read_lockfile(path)
     if path.name == "packages.lock.json":
         pins, results = _nuget_lock_pins(data)
     else:
@@ -712,7 +888,11 @@ def _check_nuget(
                 continue
             sha256 = hashlib.sha256(body).hexdigest()
             target = cache / sha256 / filename
-            _store(target, body)
+            try:
+                _store(target, body)
+            except FetchError as exc:
+                results.append(_gap(label, sha256, str(exc)))
+                continue
             message = "packages.config pins no hash: this is what nuget.org serves now"
             note = Finding("BKT-LOCK-004", message, Severity.INFO, url)
             results.append(Result(label, sha256, [*scan_artifact(target), note]))
