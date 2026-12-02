@@ -11,6 +11,7 @@ import base64
 import configparser
 import csv
 import hashlib
+import io
 import itertools
 import lzma
 import os
@@ -70,8 +71,13 @@ ARTIFACT_SUFFIXES = (".whl", ".zip") + _TAR_SUFFIXES
 SCAN_SUFFIXES = ARTIFACT_SUFFIXES + (".nupkg", ".vsix")  # what `scan` reads
 
 
-def read_archive(path: Path) -> tuple[list[tuple[str, bytes]], list[Finding]]:
+def read_archive(
+    path: Path, data: bytes | None = None
+) -> tuple[list[tuple[str, bytes]], list[Finding]]:
     """Return (member name, bytes) pairs plus any coverage-gap findings.
+
+    data, when given, is the file's bytes (already hash-checked): path then only
+    names it and is never opened.
 
     A list, not a dict: an archive can hold the same name twice, and every
     copy has to be checked.
@@ -80,16 +86,17 @@ def read_archive(path: Path) -> tuple[list[tuple[str, bytes]], list[Finding]]:
     so rules still run on them but the verdict can never be clean.
     """
     name = path.name.lower()
+    source: Path | IO[bytes] = path if data is None else io.BytesIO(data)
     try:
         if name.endswith(_ZIP_SUFFIXES):
-            with zipfile.ZipFile(path) as zf:
+            with zipfile.ZipFile(source) as zf:
                 files = [i for i in zf.infolist() if not i.is_dir()]
                 # On Windows zipfile turns \ into / in .filename; pip on Linux keeps it.
                 # orig_filename is the raw name, cut at a NUL as .filename is.
                 named = ((i.orig_filename.split("\0")[0], partial(zf.open, i)) for i in files)
                 return _read_members(path, named)
         if name.endswith(_TAR_SUFFIXES):
-            with tarfile.open(path, "r:*") as tf:
+            with _open_tar(source) as tf:
                 return _read_members(path, _tar_entries(tf))
     except (
         zipfile.BadZipFile,
@@ -105,6 +112,13 @@ def read_archive(path: Path) -> tuple[list[tuple[str, bytes]], list[Finding]]:
         return [], [Finding("BKT-SKIP-001", message, Severity.INFO, str(path))]
     message = "not a wheel or sdist file name"
     return [], [Finding("BKT-SKIP-001", message, Severity.INFO, str(path))]
+
+
+def _open_tar(source: Path | IO[bytes], ignore_zeros: bool = False) -> tarfile.TarFile:
+    if isinstance(source, Path):
+        return tarfile.open(source, "r:*", ignore_zeros=ignore_zeros)
+    source.seek(0)
+    return tarfile.open(fileobj=source, mode="r:*", ignore_zeros=ignore_zeros)
 
 
 # Opens one archive member; None for a link, which is never followed.
@@ -155,8 +169,8 @@ def _limit(path: Path, detail: str) -> Finding:
     return Finding("BKT-SKIP-002", f"archive limit hit: {detail}", Severity.INFO, str(path))
 
 
-def scan_wheel(path: Path) -> list[Finding]:
-    members, findings = read_archive(path)
+def scan_wheel(path: Path, data: bytes | None = None) -> list[Finding]:
+    members, findings = read_archive(path, data)
     if not findings:  # integrity needs every member; a cut-short read is already not_verified
         findings.extend(_check_integrity(path.name, members))
     version = split_artifact_name(path.name)[1]
@@ -610,12 +624,16 @@ def _check_integrity(filename: str, members: list[tuple[str, bytes]]) -> list[Fi
     return findings
 
 
-def scan_artifact(path: Path) -> list[Finding]:
+def scan_artifact(path: Path, data: bytes | None = None) -> list[Finding]:
     """A wheel or a NuGet package by its name; a tar is an npm tarball or an
-    sdist by what it holds."""
+    sdist by what it holds.
+
+    data, when given, is the file's bytes: they are what is scanned, and path
+    only names it (its kind, and where findings point). Pass the bytes a hash
+    was checked on, so a file swapped on disk after the check is not read."""
     if path.name.lower().endswith(".whl"):
-        return scan_wheel(path)
-    members, findings = read_archive(path)
+        return scan_wheel(path, data)
+    members, findings = read_archive(path, data)
     name = path.name.lower()
     if name.endswith(".nupkg"):
         if any(f.rule_id == "BKT-SKIP-001" for f in findings):
@@ -629,7 +647,7 @@ def scan_artifact(path: Path) -> list[Finding]:
     if shape == "sdist":
         return scan_sdist(path, (members, findings))
     # Members past a limit, or past where tarfile stops and npm reads on, are unseen.
-    cut_short = any(f.rule_id == "BKT-SKIP-002" for f in findings) or _npm_reads_on(path)
+    cut_short = any(f.rule_id == "BKT-SKIP-002" for f in findings) or _npm_reads_on(path, data)
     if shape == "npm" and not cut_short:
         return npm.scan_npm(_sdist_stem(path.name), members, findings)
     # Read it both ways, so neither reading hides what the other finds.
@@ -643,14 +661,15 @@ def scan_artifact(path: Path) -> list[Finding]:
     return scan_sdist(path, (members, findings)) + npm.scan_npm(stem, members, []) + [gap]
 
 
-def _npm_reads_on(path: Path) -> bool:
+def _npm_reads_on(path: Path, data: bytes | None = None) -> bool:
     """True when a tar has entries past a zero block or a bad header. tarfile
     (and so pip) stops there without an error; npm's tar reader skips them and
     reads on, so npm installs entries this scan never saw."""
+    source: Path | IO[bytes] = path if data is None else io.BytesIO(data)
     try:
-        with tarfile.open(path, "r:*") as tf:
+        with _open_tar(source) as tf:
             seen = sum(1 for _ in itertools.islice(tf, MAX_MEMBERS + 1))
-        with tarfile.open(path, "r:*", ignore_zeros=True) as tf:
+        with _open_tar(source, ignore_zeros=True) as tf:
             return next(itertools.islice(tf, seen, None), None) is not None
     except (tarfile.TarError, EOFError, zlib.error, lzma.LZMAError, OSError):
         return True  # cannot tell: treat as unseen

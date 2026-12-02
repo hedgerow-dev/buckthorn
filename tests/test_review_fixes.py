@@ -183,7 +183,7 @@ def test_cache_write_does_not_follow_a_planted_link(tmp_path, make_wheel):
     (cache / sha).mkdir(parents=True)
     (cache / sha / "pkg-1.0-py3-none-any.whl").symlink_to(victim)
     url = "https://files.pythonhosted.org/packages/aa/pkg-1.0-py3-none-any.whl"
-    result = lock._fetch_and_scan("pkg-1.0-py3-none-any.whl", sha, url, lambda u, n: data, cache)
+    result = lock._fetch_and_scan("pkg-1.0-py3-none-any.whl", sha, url, lambda u, n: data, cache)[0]
     assert result.verdict == "not_verified"
     assert "cache entry is a link" in result.findings[0].message
     assert victim.read_text() == "keep me"

@@ -243,7 +243,7 @@ def _check_pin(
         )
     for filename, sha, url in chosen:
         progress(filename)
-        results.append(_fetch_and_scan(filename, sha, url, fetch, cache))
+        results.append(_fetch_and_scan(filename, sha, url, fetch, cache)[0])
     return results
 
 
@@ -280,6 +280,13 @@ def scan_release(
 
     FetchError when the release cannot be read from PyPI or has no such file.
     """
+    return _scan_release(name, version, fetch, cache_dir)[0]
+
+
+def _scan_release(
+    name: str, version: str, fetch: Fetch | None, cache_dir: Path | None
+) -> tuple[Result, bytes | None]:
+    """scan_release, plus the hash-checked bytes that were scanned (None if none were)."""
     fetch = fetch or fetch_url
     usable = [
         (filename, sha, url)
@@ -319,38 +326,40 @@ def _fetch_and_scan(
     cache: Path,
     algorithm: str = "sha256",
     label: str | None = None,
-) -> Result:
+) -> tuple[Result, bytes | None]:
     """sha is the pinned hex digest in algorithm ("nuget" is NuGet's content hash).
     The Result is named label (else filename) and carries the file's sha256,
-    whatever the lockfile pinned."""
+    whatever the lockfile pinned. Returned with it are the hash-checked bytes
+    that were scanned (None if none were): the cached file is not opened again
+    after the check, so swapping it then changes nothing."""
     label = label or filename
     # The cache is keyed by the pinned hash and re-checked on every read, so a
     # tampered entry is fetched again rather than trusted.
     target = cache / sha / filename
     gap_sha = sha if algorithm == "sha256" else ""
     if _linked(target):
-        return _gap(label, gap_sha, _LINKED)
+        return _gap(label, gap_sha, _LINKED), None
     data = _read_cached(target)  # None if not cached, or too large to be: fetched again
     if data is None or _digest(algorithm, data) != sha:
         try:
             data = fetch(url, MAX_DOWNLOAD_BYTES)
         except FetchError as exc:
-            return _gap(label, gap_sha, f"could not fetch: {exc}")
+            return _gap(label, gap_sha, f"could not fetch: {exc}"), None
         actual = _digest(algorithm, data)
         if not actual:
             message = "not a package NuGet would read, so its content hash is unknown"
-            return _gap(label, hashlib.sha256(data).hexdigest(), message)
+            return _gap(label, hashlib.sha256(data).hexdigest(), message), None
         if actual != sha:
             kind = "NuGet content hash" if algorithm == "nuget" else algorithm
             message = f"downloaded file's {kind} is {actual}, the lockfile pins {sha}"
             finding = Finding("BKT-LOCK-001", message, Severity.HIGH, url)
-            return Result(label, hashlib.sha256(data).hexdigest(), [finding])
+            return Result(label, hashlib.sha256(data).hexdigest(), [finding]), None
         try:
             _store(target, data)
         except FetchError as exc:
-            return _gap(label, gap_sha, str(exc))
+            return _gap(label, gap_sha, str(exc)), None
     data_sha256 = sha if algorithm == "sha256" else hashlib.sha256(data).hexdigest()
-    return Result(label, data_sha256, scan_artifact(target))
+    return Result(label, data_sha256, scan_artifact(target, data)), data
 
 
 def _linked(target: Path) -> bool:
@@ -599,7 +608,8 @@ def _check_npm(
             # Same integrity, same bytes: scanned once. Only a scanned copy counts.
             if sha512 not in seen:
                 progress(label)
-                result = _fetch_and_scan(filename, sha512, str(url), fetch, cache, "sha512", label)
+                args = (filename, sha512, str(url), fetch, cache, "sha512", label)
+                result = _fetch_and_scan(*args)[0]
                 results.append(result)
                 seen.add(sha512)
                 unchecked = {"BKT-LOCK-001", "BKT-LOCK-002"}
@@ -756,7 +766,8 @@ def _check_nuget(
             url = f"{_NUGET_FLAT}/{package_id.lower()}/{normalized.lower()}/{filename}"
             progress(label)
             if sha512 is not None:
-                results.append(_fetch_and_scan(filename, sha512, url, fetch, cache, "nuget", label))
+                result = _fetch_and_scan(filename, sha512, url, fetch, cache, "nuget", label)[0]
+                results.append(result)
                 continue
             try:
                 body = fetch(url, MAX_DOWNLOAD_BYTES)
@@ -772,7 +783,9 @@ def _check_nuget(
                 continue
             message = "packages.config pins no hash: this is what nuget.org serves now"
             note = Finding("BKT-LOCK-004", message, Severity.INFO, url)
-            results.append(Result(label, sha256, [*scan_artifact(target), note]))
+            findings = scan_artifact(target, body)
+            del body  # not held while the next package downloads
+            results.append(Result(label, sha256, [*findings, note]))
     return results
 
 

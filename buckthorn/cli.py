@@ -467,11 +467,13 @@ def artifacts(targets: list[Path]) -> list[Path]:
 def scan_file(path: Path) -> Result:
     if path.is_dir():
         return hf.scan_folder(path)
-    digest = hashlib.sha256()
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(1 << 20), b""):
-            digest.update(chunk)
-    return Result(str(path), digest.hexdigest(), scan_artifact(path))
+    # Read once, capped: the bytes hashed are the bytes scanned.
+    try:
+        data = lock._read_capped(path, lock.MAX_DOWNLOAD_BYTES)
+    except (OSError, ValueError) as exc:
+        gap = Finding("BKT-SKIP-001", f"could not read: {exc}", Severity.INFO, str(path))
+        return Result(str(path), "", [gap])
+    return Result(str(path), hashlib.sha256(data).hexdigest(), scan_artifact(path, data))
 
 
 def _overall(results: list[Result]) -> str:

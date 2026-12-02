@@ -639,19 +639,3 @@ def test_mcp_server_names_cannot_forge_workflow_commands(pypi, tmp_path, capsys)
     captured = capsys.readouterr()
     lines = (captured.out + captured.err).splitlines()
     assert lines and not any(line.lstrip().startswith("::") for line in lines)
-
-
-def test_requires_are_not_read_through_a_linked_hash_folder(
-    tmp_path, make_wheel, monkeypatch, symlink
-):
-    from buckthorn.findings import Result
-
-    wheel = make_wheel({"pkg/__init__.py": ""})
-    sha = hashlib.sha256(wheel.read_bytes()).hexdigest()
-    cache = tmp_path / "cache"
-    cache.mkdir()
-    symlink(cache / sha, wheel.parent)  # swapped in after scan_release read the cache
-    result = Result(wheel.name, sha, [])
-    monkeypatch.setattr(lock, "scan_release", lambda *args, **kwargs: result)
-    resolver = mcp_config._Resolver(lambda url, n: b"", cache)
-    assert resolver._requires_from_artifact("pkg", "1.0") == (None, "its files could not be read")

@@ -775,16 +775,13 @@ class _Resolver:
         self, name: str, version: str
     ) -> tuple[list[str] | None, str | None]:
         try:
-            result = lock.scan_release(name, version, fetch=self.fetch, cache_dir=self.cache)
+            result, data = lock._scan_release(name, version, self.fetch, self.cache)
         except lock.FetchError as exc:
             raise _SkipVersion(str(exc)) from exc
         self.scans[(canonicalize_name(name), version)] = result
-        if any(f.rule_id in _UNREADABLE for f in result.findings) or not result.sha256:
+        if any(f.rule_id in _UNREADABLE for f in result.findings) or data is None:
             return None, "its files could not be read"
-        path = self.cache / result.sha256 / result.path
-        if lock._linked(path) or not path.is_file():
-            return None, "its files could not be read"
-        return _read_static_requires(path)
+        return _read_static_requires(Path(result.path), data)
 
     def _save(self) -> tuple:
         return (
@@ -881,13 +878,14 @@ def _requires_from_index(document: dict) -> list[str] | object:
     return raw
 
 
-def _read_static_requires(path: Path) -> tuple[list[str] | None, str | None]:
-    """Requires-Dist from a hash-checked wheel or sdist, without building it.
+def _read_static_requires(path: Path, archive: bytes) -> tuple[list[str] | None, str | None]:
+    """Requires-Dist from a hash-checked wheel or sdist (archive, named path),
+    without building it.
 
     A wheel with no Requires-Dist depends on nothing: wheel metadata is static.
     An sdist that omits it, or marks it dynamic, is not known from here.
     """
-    members, _findings = read_archive(path)
+    members, _findings = read_archive(path, archive)
     wheel = path.name.lower().endswith(".whl")
     if wheel:
         found = [
@@ -897,9 +895,7 @@ def _read_static_requires(path: Path) -> tuple[list[str] | None, str | None]:
         ]
     else:
         found = [
-            data
-            for name, data in members
-            if name.count("/") == 1 and name.endswith("/PKG-INFO")
+            data for name, data in members if name.count("/") == 1 and name.endswith("/PKG-INFO")
         ]
     if len(found) != 1:
         if wheel:
