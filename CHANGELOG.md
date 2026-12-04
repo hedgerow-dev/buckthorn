@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `buckthorn init` pins the Action and the pre-commit hook to v0.5.0.
+
 ## 0.5.0 - 2026-12-04
 
 **Behaviour change that can fail an existing CI run:** the new
