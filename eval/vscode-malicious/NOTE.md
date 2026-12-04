@@ -74,3 +74,41 @@ theme. A `package.json` past the archive limit is a gap, not `META-001`.
 - **Shipped scripts:** before the theme rule, 13 of the top 100 were flagged
   for one (language tools running their own scripts), so for anything but a
   theme it is a note.
+
+## Run 4: where it fetches from
+
+Added: a URL at a public IP address (`BKT-VSX-NET-001`) and a file-drop,
+paste or tunnel host (`BKT-VSX-NET-002`), anywhere in the extension's
+JavaScript. Measured first as raw counts: a public IP in 14 malicious and 1
+benign (Cloudflare's resolver, now left out), a drop host in 6 and 0. A
+`curl ... | sh` string was also tried: 0 malicious and 3 benign (install
+hints for uv and gcloud), so it was dropped.
+
+| | Flagged | Not verified | Clean |
+|---|---|---|---|
+| Malicious, run 3 | 50 | 23 | 49 |
+| Malicious, run 4 | 56 | 21 | 45 |
+| Top 100 Open VSX, run 4 | 10 | 21 | 69 |
+
+The benign top 100 did not change.
+
+## Run 5: look-alikes
+
+Added, from the extension's `package.json`: a display name a popular
+extension has, from another publisher (`BKT-VSX-NAME-001`); a publisher a
+letter or two from a popular one (`-002`); characters no editor shows in the
+name (`-003`). Popular: the top 1,000 VS Code Marketplace extensions by
+installs on 2026-11-26 (`scripts/fetch_popular.py`, written to
+`buckthorn/vsx_popular.py`). Measured first: 11 of 122 malicious took a
+popular name or publisher, 10 hid characters in their names; in the top 100
+Open VSX, 1 and 0.
+
+| | Flagged | Not verified | Clean |
+|---|---|---|---|
+| Malicious, run 4 | 56 | 21 | 45 |
+| Malicious, run 5 | 64 | 19 | 39 |
+| Top 100 Open VSX, run 5 | 11 | 20 | 69 |
+
+The new benign flag is `jmxgrog.vscode-nuget-package-manager`, which takes the
+name of `jmrog.vscode-nuget-package-manager`: a republish under a near-identical
+publisher, which is what the rule is for.
