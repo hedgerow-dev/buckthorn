@@ -12,11 +12,11 @@ You need Python 3.11 or newer. Install Buckthorn with pipx so the
 `pip install --user` is not):
 
 ```bash
-pipx install buckthorn==0.4.0
+pipx install buckthorn==0.5.0
 ```
 
 You can also run one-off commands without installing, with
-`uvx buckthorn@0.4.0 …`.
+`uvx buckthorn@0.5.0 …`.
 
 In a Claude Code project, turn the hook on:
 
@@ -80,7 +80,7 @@ To check a lockfile before CI installs anything:
 
 ```yaml
 - uses: actions/checkout@v4
-- uses: hedgerow-dev/buckthorn@v0.4.0
+- uses: hedgerow-dev/buckthorn@v0.5.0
   with:
     lockfile: package-lock.json   # or uv.lock, poetry.lock, npm-shrinkwrap.json
 ```

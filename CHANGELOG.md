@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.5.0 - 2026-12-04
+
+**Behaviour change that can fail an existing CI run:** the new
+`BKT-VSX-NET-*` and `BKT-VSX-NAME-*` rules can flag a `.vsix` that passed
+before.
 
 - VS Code extensions: a URL at a public IP address or a file-drop, paste or
   tunnel host anywhere in the extension's JavaScript (`BKT-VSX-NET-001`,
