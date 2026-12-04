@@ -11,6 +11,8 @@
   `eval/vscode-malicious/NOTE.md`.
 - The README is a short how-to. The previous, longer text is in
   [docs/guide.md](docs/guide.md).
+- `buckthorn init` pins the Action and the pre-commit hook to v0.4.0 and
+  turns the download cache on in the workflow it writes.
 
 ## 0.4.0 - 2026-12-02
 
