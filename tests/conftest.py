@@ -89,6 +89,7 @@ def no_osv_snapshot(tmp_path_factory, monkeypatch):
     monkeypatch.setenv("BUCKTHORN_OSV_DIR", str(tmp_path_factory.mktemp("osv")))
     monkeypatch.delenv("BUCKTHORN_OSV", raising=False)
     monkeypatch.delenv("BUCKTHORN_OSV_STALE_DAYS", raising=False)
+    monkeypatch.delenv("BUCKTHORN_MIN_AGE", raising=False)
 
 
 def pytest_collection_modifyitems(items):

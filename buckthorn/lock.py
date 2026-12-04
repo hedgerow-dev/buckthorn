@@ -13,6 +13,7 @@ from __future__ import annotations
 import base64
 import binascii
 import contextlib
+import datetime
 import functools
 import hashlib
 import io
@@ -150,6 +151,7 @@ def ecosystems(path: Path) -> set[str]:
         return {"npm"}
     pypi = path.name in ("uv.lock", "poetry.lock") or path.suffix in (".txt", ".in")
     return {"pypi"} if pypi or path.name.startswith("requirements") else set()
+
 
 def _parse_requirements(text: str) -> list[Pin]:
     pins = []
@@ -318,7 +320,15 @@ def _check_pin(
                 and _same_version(v, pin.version)
             )
         ]
-        hits = {(n, v): known_malware("pypi", n, v) for n, v in others} if known_malware else {}
+        # The hold is for the pin's own release, not for other readings of a file name.
+        hits = (
+            {
+                (n, v): [f for f in known_malware("pypi", n, v) if not f.metadata.get("hold")]
+                for n, v in others
+            }
+            if known_malware
+            else {}
+        )
         stopped = [(n, v, found) for (n, v), found in hits.items() if stops_download(found)]
         if stopped:
             results.extend(Result(f"{n}=={v}", "", found) for n, v, found in stopped)
@@ -1283,7 +1293,7 @@ def with_known(found: list[Result], known: list[Finding], label: str = "") -> li
     """
     if not known:
         return found
-    message = "known malware allowlisted, but no file of it was scanned"
+    message = "allowlisted (known malware or the release-age hold), but no file of it was scanned"
     if not found:
         found = [_gap(label, "", message)]
     for result in found:
@@ -1291,6 +1301,109 @@ def with_known(found: list[Result], known: list[Finding], label: str = "") -> li
             result.findings.append(Finding("BKT-LOCK-002", message, Severity.INFO, result.path))
         result.findings.extend(known)
     return found
+
+
+# The release-age hold (--min-age): a release younger than the hold is not
+# fetched. In the live watch OSV reported 53 of 118 malicious releases with code
+# within 48 hours of publish, and 104 within 7 days (eval/live-watch/RESULTS.md).
+AGE_RULE = "BKT-LOCK-005"
+MIN_AGE_ENV = "BUCKTHORN_MIN_AGE"
+_MIN_AGE = re.compile(r"(\d+)([mhd])")
+_UNITS = {"m": 60, "h": 3600, "d": 86400}
+_MAX_HOLD = 3650 * 86400  # ten years: past that it is a typo, not a hold
+
+
+def parse_min_age(text: str) -> float:
+    """Seconds in a hold written as 90m, 48h or 7d (any case); 0 is none.
+    ValueError for anything else."""
+    value = text.strip().lower()
+    if value == "0":
+        return 0.0
+    match = _MIN_AGE.fullmatch(value)
+    if not match:
+        raise ValueError(f"{text!r}: give the hold in minutes, hours or days, as 90m, 48h or 7d")
+    seconds = int(match[1]) * _UNITS[match[2]]
+    if seconds > _MAX_HOLD:
+        raise ValueError(f"{text!r}: a hold of more than 3650 days")
+    return float(seconds)
+
+
+def release_time(ecosystem: str, name: str, version: str, fetch: Fetch) -> float | None:
+    """When the registry says name==version was published: PyPI's newest file
+    upload (a file added to an old release is as new as the day it was added),
+    npm's time entry. None when it does not say. FetchError when the registry
+    cannot be read."""
+    if ecosystem == "pypi":
+        quoted = urllib.parse.quote(name, safe=""), urllib.parse.quote(version, safe="")
+        url = f"https://pypi.org/pypi/{quoted[0]}/{quoted[1]}/json"
+    elif ecosystem == "npm":
+        url = f"https://registry.npmjs.org/{urllib.parse.quote(name, safe='@')}"
+    else:
+        return None
+    try:
+        document = json.loads(fetch(url, MAX_INDEX_BYTES))
+        if ecosystem == "pypi":
+            stamps = [entry.get("upload_time_iso_8601") for entry in document["urls"]]
+        else:
+            stamps = [(document.get("time") or {}).get(version)]
+    except (ValueError, KeyError, TypeError, AttributeError, RecursionError) as exc:
+        raise FetchError(f"unexpected registry response: {type(exc).__name__}") from exc
+    times = []
+    for stamp in stamps:
+        if isinstance(stamp, str):
+            try:
+                when = datetime.datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+            except ValueError:
+                continue
+            if when.tzinfo is not None:  # a time with no zone says nothing for sure
+                times.append(when.timestamp())
+    return max(times) if times else None
+
+
+def release_age_hold(
+    min_age: float, shown: str, now: Callable[[], float] = time.time
+) -> KnownMalware:
+    """A lookup, as known_malware is asked, that finds a release younger than
+    min_age seconds (BKT-LOCK-005), or one whose release time cannot be read (a
+    coverage gap). Either stops the download, unless an allowlist entry for that
+    exact version covers it. shown is the hold as the user gave it."""
+
+    def lookup(ecosystem: str, name: str, version: str) -> list[Finding]:
+        label = f"{name}@{version}" if ecosystem == "npm" else f"{name}=={version}"
+        # "hold" marks these apart from known-malware hits (see _check_pin).
+        meta: dict = {"ecosystem": ecosystem, "name": name, "version": version, "hold": True}
+        try:
+            when = release_time(ecosystem, name, version, fetch_url)
+        except FetchError as exc:
+            message = (
+                f"its release time could not be read ({exc}), so the {shown} hold was not applied"
+            )
+            return [Finding("BKT-LOCK-002", message, Severity.INFO, label, meta)]
+        if when is None:
+            message = (
+                f"the registry gives no release time for it, so the {shown} hold was not applied"
+            )
+            return [Finding("BKT-LOCK-002", message, Severity.INFO, label, meta)]
+        age = now() - when
+        if age >= min_age:
+            return []
+        clears = datetime.datetime.fromtimestamp(when + min_age, datetime.UTC)
+        message = (
+            f"released {_ago(age)} ago, under the {shown} hold (--min-age): it passes the "
+            f"hold at {clears:%Y-%m-%d %H:%M} UTC, or allowlist {AGE_RULE} for this version"
+        )
+        return [Finding(AGE_RULE, message, Severity.MEDIUM, label, meta)]
+
+    return lookup
+
+
+def _ago(seconds: float) -> str:
+    seconds = max(seconds, 0.0)
+    if seconds < 2 * 3600:
+        return f"{int(seconds // 60)} minutes"
+    if seconds < 2 * 86400:
+        return f"{int(seconds // 3600)} hours"
+    return f"{int(seconds // 86400)} days"
 
 
 def stops_download(known: list[Finding]) -> bool:

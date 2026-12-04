@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 import tempfile
 import time
 from importlib.metadata import version
@@ -105,6 +106,7 @@ def run(
     write_allowlist: Path | None = None,
     max_extra_deps: int | None = None,
     osv_state: osv.State | None = None,
+    min_age: tuple[float, str] = (0.0, ""),
 ) -> dict:
     """Read every target, apply the allowlist, and return the guard report.
 
@@ -116,6 +118,9 @@ def run(
     A PyPI spec with extras also checks each direct dependency the extras add,
     as an unpinned spec; TooMany when that is more than max_extra_deps in all.
     osv_state is the known-malware snapshot for this run; None is disabled.
+    min_age is the release-age hold, (seconds, as given): a release younger than it
+    is flagged and not fetched, and an unpinned PyPI spec resolves to the newest
+    release old enough. (0.0, "") is none.
     osv.SnapshotError, before anything is read or fetched, when it is in use but
     cannot be consulted for these targets.
     """
@@ -126,12 +131,17 @@ def run(
     started = time.monotonic()
     osv_state = osv_state or osv.State("disabled")
     osv_state.require({e for target in targets for e in _ecosystems(target)})
-    known_malware = _known_malware(osv_state, allowlist or [])
+    hold = lock.release_age_hold(*min_age) if min_age[0] else None
+    known_malware = _known_malware(osv_state, allowlist or [], hold)
+    unheld = _known_malware(osv_state, allowlist or []) if hold else known_malware
+    older_than = time.time() - min_age[0] if min_age[0] else None
     # (input, source, name, version, result, the spec whose extras added it)
     entries: list[tuple[str, str, str, str, Result, str | None]] = []
     added: list[tuple[str, str]] = []  # (dependency spec, the spec whose extras add it)
     for target in targets:
-        read, deps = _read(target, cache_dir, verbose, known_malware, resolve_unpinned)
+        read, deps = _read(
+            target, cache_dir, verbose, known_malware, resolve_unpinned, older_than, unheld
+        )
         entries.extend((*entry, None) for entry in read)
         added.extend((dep, target) for dep in deps)
     if max_extra_deps is not None and len(added) > max_extra_deps:
@@ -140,7 +150,9 @@ def run(
             f"{max_extra_deps} checked at once; nothing was checked"
         )
     for dep, required_by in added:
-        entries.append((*_release(dep, cache_dir, known_malware, resolve_unpinned)[0], required_by))
+        entries.append(
+            (*_release(dep, cache_dir, known_malware, resolve_unpinned, older_than)[0], required_by)
+        )
     _mark_joined(entries)
     results = [entry[4] for entry in entries]
     _apply_allowlist(results, allowlist or [])
@@ -241,14 +253,18 @@ def _read(
     verbose: bool,
     known_malware: lock.KnownMalware,
     resolve_unpinned: bool = False,
+    older_than: float | None = None,
+    unheld: lock.KnownMalware | None = None,
 ) -> tuple[list[Entry], list[str]]:
     """The entries for one target, and the specs of the dependencies its extras add.
+    unheld is known_malware without the release-age hold, for npm lockfiles (npm
+    gives a release's time only in its whole registry document).
     source is "file" (a local artifact or folder), "lockfile", "pypi" (name==version)
     or "npm" (npm:name@version)."""
     if target.startswith("npm:"):
         return [_npm_release(target, cache_dir, known_malware)], []
     if not is_local(target):
-        entry, deps = _release(target, cache_dir, known_malware, resolve_unpinned)
+        entry, deps = _release(target, cache_dir, known_malware, resolve_unpinned, older_than)
         return [entry], deps
     path = Path(target)
     if path.is_dir():
@@ -257,12 +273,17 @@ def _read(
         source, results = "file", [scan_file(path)]
     elif path.is_file():
         source = "lockfile"
+        npm = path.name in lock.NPM_LOCKFILES
+        if npm and unheld is not None and unheld is not known_malware:
+            note = "the release-age hold is not applied to npm lockfiles"
+            print(f"buckthorn: {_printable(str(path))}: {note}", file=sys.stderr)
         results = _check_lockfile(
             path,
             cache_dir,
             all_files=False,
             show_progress=verbose,
-            known_malware=known_malware,
+            known_malware=unheld if npm and unheld is not None else known_malware,
+            held=unheld is not None and unheld is not known_malware,
         )
     else:
         raise InputError(f"{target}: no such file or folder")
@@ -303,6 +324,7 @@ def _release(
     cache_dir: Path | None,
     known_malware: lock.KnownMalware,
     resolve_unpinned: bool = False,
+    older_than: float | None = None,
 ) -> tuple[Entry, list[str]]:
     """name==version, looked up in the OSV snapshot, then fetched from PyPI and
     hash-checked. Known malware is not fetched. Anything that cannot be fetched
@@ -323,7 +345,7 @@ def _release(
         message = "not pinned to one version (name==version), so it was not fetched or read"
         return (spec, "pypi", name, "", lock._gap(spec, "", message)), []
     try:
-        checked = release or mcp_config._newest(requirement, lock.fetch_url)
+        checked = release or mcp_config._newest(requirement, lock.fetch_url, older_than)
     except lock.FetchError as exc:
         gap = lock._gap(spec, "", f"could not fetch from PyPI: {exc}")
         return (spec, "pypi", name, release, gap), []

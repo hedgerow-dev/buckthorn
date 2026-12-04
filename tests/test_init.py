@@ -118,6 +118,7 @@ def test_workflow_content(tmp_path):
     assert "run:" not in text
     assert "allow-not-verified" not in text
     assert '          cache: "true"\n' in text
+    assert "min-age" not in text  # v0.5.0's Action has no min-age input
 
 
 def test_push_branch_defaults_to_origin_head(tmp_path):
@@ -575,3 +576,10 @@ def test_claude_hook_is_not_written_when_init_fails_on_bad_input(tmp_path, capsy
     assert main(["init", str(root), "--claude-hook"]) == 2
     assert "symlink" in capsys.readouterr().err
     assert not (root / ".claude").exists()
+
+
+def test_the_workflow_holds_releases_a_week_once_the_pinned_action_can(monkeypatch):
+    monkeypatch.setattr(init, "RELEASE", "v0.6.0")
+    text = init.workflow(["uv.lock"], "main")
+    assert '          cache: "true"\n          # Hold back' in text
+    assert '          min-age: "7d"\n' in text
