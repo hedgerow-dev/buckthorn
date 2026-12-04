@@ -27,6 +27,13 @@ UPLOAD_SARIF = (
 
 REPO_URL = "https://github.com/hedgerow-dev/buckthorn"
 WORKFLOW = Path(".github/workflows/buckthorn.yml")
+# The first release whose Action takes min-age. Until RELEASE is one, the
+# workflow leaves it out: an older Action would warn of an unknown input and
+# hold nothing.
+HOLD_SINCE = (0, 6, 0)
+HOLD = """          # Hold back releases under 7 days old: most malware is reported by then.
+          min-age: "7d"
+"""
 PRECOMMIT = Path(".pre-commit-config.yaml")
 
 # What the released Action reads. NuGet lockfiles are checked on main but not
@@ -101,6 +108,8 @@ def workflow(lockfiles: list[str], branch: str) -> str:
 
     paths = "".join(f"      - {q(p)}\n" for p in [*lockfiles, WORKFLOW.as_posix()])
     matrix = "".join(f"          - {q(p)}\n" for p in lockfiles)
+    pinned = tuple(int(part) for part in RELEASE.removeprefix("v").split("."))
+    hold = HOLD if pinned >= HOLD_SINCE else ""
     return f"""\
 # Written by `buckthorn init`. Checks every file these lockfiles pin for code
 # that runs at install, start-up or import, before anything is installed.
@@ -143,7 +152,7 @@ jobs:
         with:
           lockfile: ${{{{ matrix.lockfile }}}}
           cache: "true"
-      - uses: {UPLOAD_SARIF}
+{hold}      - uses: {UPLOAD_SARIF}
         # Fork pull requests get no security-events token, and code scanning may
         # be off for a private repo: the upload never fails the build, the check
         # above does.

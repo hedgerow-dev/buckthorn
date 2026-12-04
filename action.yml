@@ -44,6 +44,12 @@ inputs:
       against the lockfile's hash and scanned again on every run.
     required: false
     default: "false"
+  min-age:
+    description: >-
+      Hold back a PyPI or npm release younger than this (90m, 48h, 7d): it is
+      flagged and not fetched. Empty for no hold.
+    required: false
+    default: ""
   output:
     description: Path for the SARIF report.
     required: false
@@ -125,6 +131,7 @@ runs:
         ALLOW_NOT_VERIFIED: ${{ inputs.allow-not-verified }}
         OUTPUT: ${{ inputs.output }}
         RECEIPT: ${{ inputs.receipt }}
+        MIN_AGE: ${{ inputs.min-age }}
       run: |
         # Only a receipt this check wrote may be signed, never one already in
         # the checkout. Both paths may be symlinks planted in the checkout, and
@@ -145,6 +152,9 @@ runs:
         fi
         if [ -n "$CACHE_DIR" ]; then
           args+=(--cache-dir "$CACHE_DIR")
+        fi
+        if [ -n "$MIN_AGE" ]; then
+          args+=(--min-age "$MIN_AGE")
         fi
         if [ "$ALLOW_NOT_VERIFIED" = "true" ]; then
           args+=(--allow-not-verified)

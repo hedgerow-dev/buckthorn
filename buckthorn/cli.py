@@ -85,6 +85,7 @@ def main(argv: list[str] | None = None) -> int:
         help="check every pinned file, not only the one this machine would install",
     )
     _add_osv_arguments(check)
+    _add_min_age_argument(check)
     _add_report_arguments(check)
     diff = sub.add_parser("diff", help="report only what an upgrade adds")
     diff.add_argument("old", help="the version you have: a wheel or sdist, or name==version")
@@ -181,6 +182,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     guard.add_argument("--cache-dir", type=Path, metavar="DIR", help="keep downloads here")
     _add_osv_arguments(guard)
+    _add_min_age_argument(guard)
     guard.add_argument("--json", action="store_true", help="print the decision as JSON")
     guard.add_argument("-f", "--format", choices=("text", "json"), default="text")
     guard.add_argument("-v", "--verbose", action="store_true", help="say what was checked")
@@ -273,14 +275,24 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "check":
             with _osv_state(args.osv) as args.osv_state:
                 args.osv_state.require({e for path in args.lockfile for e in lock.ecosystems(path)})
-                known_malware = _known_malware(args.osv_state, allow)
-                results = [
-                    result
-                    for path in args.lockfile
-                    for result in _check_lockfile(
-                        path, args.cache_dir, args.all_files, known_malware=known_malware
+                hold = _hold(args.min_age)
+                held = _known_malware(args.osv_state, allow, hold)
+                unheld = _known_malware(args.osv_state, allow)
+                results = []
+                for path in args.lockfile:
+                    # npm gives a release's time only in its whole registry document
+                    # (tens of MB for some), so npm lockfile pins are not held.
+                    npm = path.name in lock.NPM_LOCKFILES
+                    if hold and npm:
+                        note = "the release-age hold is not applied to npm lockfiles"
+                        print(_printable(f"buckthorn: {path}: {note}"), file=sys.stderr)
+                    results += _check_lockfile(
+                        path,
+                        args.cache_dir,
+                        args.all_files,
+                        known_malware=unheld if npm else held,
+                        held=bool(hold),
                     )
-                ]
         elif args.command == "diff":
             results = [_diff(args.old, args.new, args.cache_dir)]
         elif args.command == "env":
@@ -352,6 +364,7 @@ def _guard(args: argparse.Namespace) -> int:
                 write_allowlist=args.write_allowlist,
                 max_extra_deps=args.max_extra_deps,
                 osv_state=osv_state,
+                min_age=_min_age(args.min_age),
             )
     # An unreadable file, a bad --cache-dir, an OSV snapshot in use that cannot be
     # consulted or that fails mid-query.
@@ -380,29 +393,41 @@ def _osv_state(flag: bool | None) -> osv.State:
         raise InputError(str(exc)) from exc
 
 
-def _known_malware(state: osv.State, allow: list[dict[str, str]]) -> lock.KnownMalware:
-    """state.lookup, with each finding an allowlist entry covers marked "allowlisted", so
-    that package is fetched and scanned like any other (the allowlist then moves it aside)."""
+def _known_malware(
+    state: osv.State, allow: list[dict[str, str]], hold: lock.KnownMalware | None = None
+) -> lock.KnownMalware:
+    """state.lookup, then the release-age hold if there is one, with each finding an
+    allowlist entry covers marked "allowlisted", so that package is fetched and
+    scanned like any other (the allowlist then moves it aside)."""
 
-    def lookup(ecosystem: str, name: str, version: str) -> list[Finding]:
-        found = state.lookup(ecosystem, name, version)
+    def mark(found: list[Finding]) -> list[Finding]:
         for finding in found:
             if any(_osv_allows(finding, e) for e in allow):
                 finding.metadata["allowlisted"] = True
+        return found
+
+    def lookup(ecosystem: str, name: str, version: str) -> list[Finding]:
+        found = mark(state.lookup(ecosystem, name, version))
+        # Known malware is not asked about further. Allowlisted known malware is: an
+        # entry for the OSV hit does not cover the hold.
+        if hold and not lock.stops_download(found):
+            found = found + mark(hold(ecosystem, name, version))
         return found
 
     return lookup
 
 
 def _osv_allows(finding: Finding, entry: dict[str, str]) -> bool:
-    """Whether an allowlist entry covers a known-malware hit: the exact package and
-    version the hit was looked up for (its metadata), whatever result carries it."""
+    """Whether an allowlist entry covers a known-malware hit or a release-age hold:
+    the exact package and version it was looked up for (its metadata), whatever
+    result carries it. An entry with no version never covers one."""
     meta = finding.metadata
     ecosystem, name, release = meta.get("ecosystem"), meta.get("name"), meta.get("version")
     if not (ecosystem in osv.ECOSYSTEMS and isinstance(name, str) and isinstance(release, str)):
         return False
     return (
-        entry["rule"] == osv.RULE
+        entry["rule"] == finding.rule_id
+        and finding.rule_id in (osv.RULE, lock.AGE_RULE)
         and bool(name and release)
         and osv.normalize(ecosystem, entry["package"]) == osv.normalize(ecosystem, name)
         and entry.get("version") == release
@@ -573,8 +598,10 @@ def _baseline(results: list[Result]) -> list[dict[str, str]]:
         for finding in result.findings:
             if finding.severity == Severity.INFO or finding.rule_id in COVERAGE_RULE_IDS:
                 continue
-            if finding.rule_id == osv.RULE:
-                continue  # known malware is never accepted in bulk; write that entry by hand
+            if finding.rule_id in (osv.RULE, lock.AGE_RULE):
+                # Known malware, and a release too new to have been fetched, are never
+                # accepted in bulk: write that entry by hand.
+                continue
             if "@" in result.path and "@" in finding.file_path:
                 continue  # code fetched from another repo's main branch is never allowed
             entry = {"rule": finding.rule_id, "package": package}
@@ -592,7 +619,7 @@ def _apply_allowlist(results: list[Result], entries: list[dict[str, str]]) -> No
         package, release = _package_of(result)
         kept = []
         for finding in result.findings:
-            if finding.rule_id == osv.RULE:  # matched on the hit itself, not on this result
+            if finding.rule_id in (osv.RULE, lock.AGE_RULE):  # on the hit itself, not this result
                 reason = next((e["reason"] for e in entries if _osv_allows(finding, e)), None)
                 if reason is None:
                     kept.append(finding)
@@ -681,9 +708,11 @@ def _check_lockfile(
     all_files: bool,
     show_progress: bool = True,
     known_malware: lock.KnownMalware | None = None,
+    held: bool = False,
 ) -> list[Result]:
     """show_progress=False keeps each download's name off stderr (guard is quiet on allow).
-    known_malware is asked about each lockfile pin before it is fetched (not MCP configs)."""
+    known_malware is asked about each lockfile pin before it is fetched (not MCP configs).
+    held: a release-age hold is on, which an MCP config does not get: say so."""
     if not path.is_file():
         raise InputError(f"{path}: no such file")
 
@@ -697,6 +726,9 @@ def _check_lockfile(
         is_lock = path.name in lock.NPM_LOCKFILES + lock.NUGET_LOCKFILES
         servers = None if is_lock else mcp_config.servers(lock.read_lockfile_text(path))
         if servers is not None:
+            if held:
+                note = "the release-age hold is not applied to MCP configs"
+                print(_printable(f"buckthorn: {path}: {note}"), file=sys.stderr)
             results = mcp_config.check(servers, cache_dir=cache_dir, progress=progress)
         else:
             results = lock.check(
@@ -711,6 +743,33 @@ def _check_lockfile(
     for result in results:
         result.source = str(path)
     return results
+
+
+def _add_min_age_argument(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--min-age",
+        metavar="AGE",
+        help=f"hold back a PyPI or npm release younger than AGE (90m, 48h, 7d): it is "
+        f"flagged and not fetched (default: ${lock.MIN_AGE_ENV}, else no hold; 0 for none)",
+    )
+
+
+def _min_age(given: str | None) -> tuple[float, str]:
+    """The release-age hold from --min-age, else BUCKTHORN_MIN_AGE: (seconds, as
+    given). (0.0, "") for none."""
+    source = "--min-age" if given is not None else lock.MIN_AGE_ENV
+    text = (given if given is not None else os.environ.get(lock.MIN_AGE_ENV, "")).strip()
+    if not text:
+        return 0.0, ""
+    try:
+        return lock.parse_min_age(text), text
+    except ValueError as exc:
+        raise InputError(f"{source}: {exc}") from exc
+
+
+def _hold(given: str | None) -> lock.KnownMalware | None:
+    seconds, shown = _min_age(given)
+    return lock.release_age_hold(seconds, shown) if seconds else None
 
 
 def _add_osv_arguments(parser: argparse.ArgumentParser) -> None:

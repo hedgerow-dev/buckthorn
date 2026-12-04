@@ -403,6 +403,7 @@ nuget.org serves now is scanned, with a `BKT-LOCK-004` note.
 | BKT-LOCK-002 | info (coverage) | A pin could not be checked: not pinned with `==` and a hash, from another index or a git or local source, not found on PyPI, not fetched, or a file name that is not a plain wheel or sdist name. For npm: a `resolved` URL off registry.npmjs.org (git, local, another registry), no sha512 `integrity`, or a lockfile version 1. For NuGet: no sha512 `contentHash`, an id or version that is not plain and exact, not found on nuget.org, a signed package NuGet would refuse, or a file that is not a `packages.lock.json` of version 1 to 3 or a `packages.config` that parses. For any ecosystem: a download cache entry (the file or its hash folder) that is a symlink or a Windows junction. |
 | BKT-LOCK-003 | info | No file of a pin installs on this machine (a Windows-only wheel on macOS, or an npm package for another `os` or `cpu`), so none was checked. `--all-files` checks them all. |
 | BKT-LOCK-004 | info | A `packages.config` package: nothing pins its bytes, so what nuget.org serves now was scanned. |
+| BKT-LOCK-005 | medium | With a release-age hold (`--min-age 7d` on `guard` or `check`, or `BUCKTHORN_MIN_AGE`), a PyPI release, or an npm release given to `guard`, published less than that long ago, by the registry's own time (PyPI's newest file upload, npm's `time` entry). It is not fetched. A release whose time cannot be read is `BKT-LOCK-002`. Only an allowlist entry naming that exact version lets it be fetched and scanned. |
 
 ## Known malware (OSV snapshot)
 

@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Release-age hold: `--min-age 7d` on `guard` and `check` (or
+  `BUCKTHORN_MIN_AGE`, or the Action's `min-age` input) holds back a PyPI or
+  npm release published less than that long ago (`BKT-LOCK-005`, not
+  fetched), and `--resolve-unpinned` picks the newest release old enough. Off
+  by default; `buckthorn init` writes `min-age: "7d"` once the Action it
+  pins takes it (from the pin to 0.6.0). Not applied to npm
+  lockfiles or NuGet. In the live watch, OSV
+  reported 53 of 118 malicious releases with code within 48 hours and 104
+  within 7 days.
 - `buckthorn init` pins the Action and the pre-commit hook to v0.5.0.
 
 ## 0.5.0 - 2026-12-04

@@ -190,6 +190,10 @@ steps:
   A cached file, or its hash folder, that is a symlink or a Windows
   junction is not used: that artifact is `not_verified`. The same goes for
   `--cache-dir` on the command line.
+- **Release-age hold.** `min-age: "7d"` flags a PyPI or npm release
+  published less than 7 days ago and does not fetch it (see
+  [the hold](#release-age-hold)). `buckthorn init` writes it once it pins
+  a release whose Action takes it (0.6.0 on).
 - **All inputs**, including `allowlist` and signed receipts, are in
   [action.yml](https://github.com/hedgerow-dev/buckthorn/blob/main/action.yml).
 
@@ -267,6 +271,32 @@ buckthorn guard npm:@demo/pkg@1.0.0
   project's.
 - **Accepting a finding:** `--write-allowlist FILE` works as it does for
   `scan` and `check`.
+- **Release-age hold:** `--min-age 7d` (or `BUCKTHORN_MIN_AGE`), as for
+  `check`, below. An unpinned spec with `--resolve-unpinned` is checked at the
+  newest release old enough.
+
+### Release-age hold
+
+`--min-age AGE` on `guard` and `check` (`90m`, `48h`, `7d`; `0` for none),
+else `BUCKTHORN_MIN_AGE`, holds back a PyPI or npm release published less
+than `AGE` ago: it is `BKT-LOCK-005` (medium) and is not fetched. The age is
+the registry's own time: PyPI's newest file upload (a file added to an old release counts as new), npm's `time` entry. A
+release whose time cannot be read is `not_verified`.
+
+- **Why:** most malware is reported and removed within days. In the live
+  watch, OSV reported 53 of 118 malicious releases with code within 48 hours
+  of publish and 104 within 7 days
+  ([results](../eval/live-watch/RESULTS.md)).
+- **A release you need now** (a security fix): an allowlist entry with
+  `"rule": "BKT-LOCK-005"` and that exact `version` lets it be fetched and
+  scanned. One without a version never does.
+- **The Claude Code hook** passes its environment to `guard`: set
+  `BUCKTHORN_MIN_AGE` where Claude Code runs.
+- **Off by default.** `buckthorn init` turns it on at 7 days in the workflow
+  it writes, once the Action it pins takes `min-age` (0.6.0 on).
+- **Not held:** npm lockfile pins in `check` (npm gives a release's time
+  only in its whole registry document, tens of MB for some packages; `check`
+  says so on stderr), and NuGet. `guard npm:name@version` is held.
 - **npm:** `npm:name@1.2.3`, `npm:name@tag`, `npm:name` (the `latest` tag)
   and `npm:@scope/name@...`. The tarball is fetched from registry.npmjs.org
   only and checked against the registry's `integrity` (sha512), else its

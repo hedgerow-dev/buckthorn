@@ -19,6 +19,7 @@ that parsed as one. Option values, environment values, URLs and paths are not.
 
 from __future__ import annotations
 
+import datetime
 import json
 import re
 import shlex
@@ -498,14 +499,17 @@ def _scan(
     return result
 
 
-def _newest(requirement: Requirement, fetch: lock.Fetch) -> str:
+def _newest(requirement: Requirement, fetch: lock.Fetch, older_than: float | None = None) -> str:
     """The newest release on PyPI the spec allows: not yanked, not a pre-release
-    unless only pre-releases match, as uv and pip choose."""
+    unless only pre-releases match, as uv and pip choose. With older_than (a Unix
+    time), only releases whose first file was uploaded by then: the release-age hold."""
     raw = fetch(_index_url(requirement.name), lock.MAX_INDEX_BYTES)
     try:
         releases = json.loads(raw)["releases"]
         versions = {}
         for text, files in releases.items():
+            if older_than is not None and not _uploaded_by(files, older_than):
+                continue
             if isinstance(files, list) and _installable(files):
                 try:
                     versions[Version(text)] = text
@@ -515,8 +519,25 @@ def _newest(requirement: Requirement, fetch: lock.Fetch) -> str:
         raise lock.FetchError(f"unexpected index response: {exc}") from exc
     best = max(requirement.specifier.filter(versions), default=None)
     if best is None:
-        raise lock.FetchError("no release on PyPI matches")
+        held = " and is older than the release-age hold" if older_than is not None else ""
+        raise lock.FetchError(f"no release on PyPI matches{held}")
     return versions[best]
+
+
+def _uploaded_by(files: object, cutoff: float) -> bool:
+    """Whether a release's newest file was uploaded by cutoff (a Unix time). A
+    release with no readable upload time is not."""
+    times = []
+    for entry in files if isinstance(files, list) else []:
+        stamp = entry.get("upload_time_iso_8601") if isinstance(entry, dict) else None
+        if isinstance(stamp, str):
+            try:
+                when = datetime.datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+            except ValueError:
+                continue
+            if when.tzinfo is not None:
+                times.append(when.timestamp())
+    return bool(times) and max(times) <= cutoff
 
 
 class _SkipVersion(Exception):
