@@ -971,6 +971,11 @@ npm (`BKT-NPM-HIDE-*`, `BKT-EXFIL-*`).
 | BKT-VSX-HIDE-001 | high | A file that runs holds 16 or more characters in a row that no editor shows: variation selectors, tag characters, zero-width marks. GlassWorm hid its payload this way. An emoji uses one or two. |
 | BKT-VSX-HIDE-002 | medium | A JavaScript file anywhere in the extension is `javascript-obfuscator` output: 10 or more distinct names of the form `_0x` and 4 to 6 hex digits, which no minifier writes. Any file counts, since a command or a view can run it. |
 | BKT-VSX-RUN-001 | medium | An extension that otherwise only contributes themes, icons, grammars, languages or snippets ships a script a shell runs (`.bat`, `.cmd`, `.ps1`, `.vbs`, `.sh`) and its JavaScript names that file, so it can run it. A theme needs no script. Info for any other extension: language tools run their own scripts. The script itself is not read. |
+| BKT-VSX-NET-001 | medium | A JavaScript file anywhere in the extension names a URL at a public IP address. Loopback, private and link-local addresses do not count, nor the public DNS resolvers code uses to test a connection (`1.1.1.1`, `8.8.8.8` and the like). |
+| BKT-VSX-NET-002 | medium | A JavaScript file anywhere in the extension names a file-drop, paste or tunnel host: catbox.moe, pastebin.com, paste.ee, hastebin.com, transfer.sh, 0x0.st, temp.sh, gofile.io, file.io, bashupload.com, ngrok, webhook.site, pipedream.net, requestbin.net. |
+| BKT-VSX-NAME-001 | medium | The extension's display name, in lower case and letters and digits only, is a popular extension's from another publisher. Popular: the top 1,000 VS Code Marketplace extensions by installs, shipped in `buckthorn/vsx_popular.py`. A popular publisher's own extensions do not count, nor a name under 4 letters. |
+| BKT-VSX-NAME-002 | medium | The publisher is one letter (two, for a name of 7 or more) from a popular publisher, a swap of two letters counting as one. Names under 5 letters are not compared. |
+| BKT-VSX-NAME-003 | high | The display name or name holds characters no editor shows (zero-width marks, a soft hyphen), as impostors use to pass a name check. |
 | BKT-VSX-DEPS-001 | info | `extensionDependencies` or `extensionPack` names other extensions VS Code installs with this one. They are not read here. |
 
 Coverage: an entry that names `activate` but gives no function the reader

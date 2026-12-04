@@ -265,6 +265,80 @@ def test_a_shipped_script_nothing_names_is_not_counted(make_vsix):
     assert scan_artifact(make_vsix(files, {"main": "main.js"})) == []
 
 
+@pytest.mark.parametrize(
+    "url, rule, shown",
+    [
+        ("http://54.85.145.93:8080/p", "BKT-VSX-NET-001", "54.85.145.93"),
+        ("https://files.catbox.moe/abc.exe", "BKT-VSX-NET-002", "catbox.moe"),
+        ("https://x1y2.ngrok-free.app/c", "BKT-VSX-NET-002", "ngrok-free.app"),
+        ("https://pastebin.com/raw/abc", "BKT-VSX-NET-002", "pastebin.com"),
+    ],
+)
+def test_a_raw_ip_or_a_file_drop_host_anywhere_is_medium(make_vsix, url, rule, shown):
+    files = {"main.js": "exports.activate = function () {};", "lib/u.js": f"const u = '{url}';"}
+    findings = scan_artifact(make_vsix(files, {"main": "main.js"}))
+    assert _rules(findings) == [rule]
+    assert shown in findings[0].message
+    assert verdict(findings) == "flagged"
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://127.0.0.1:3000",
+        "http://10.0.0.1",
+        "http://192.168.1.1",
+        "https://1.1.1.1/dns-query",
+        "https://catbox.moe.example.com",
+        "https://github.com/x",
+    ],
+)
+def test_local_addresses_public_resolvers_and_other_hosts_are_not_counted(make_vsix, url):
+    files = {"main.js": f"exports.activate = function () {{}}; const u = '{url}';"}
+    assert scan_artifact(make_vsix(files, {"main": "main.js"})) == []
+
+
+# Look-alikes of popular extensions.
+
+
+@pytest.mark.parametrize(
+    "manifest, rule",
+    [
+        # Named as Solidity by Juan Blanco, from someone else.
+        ({"publisher": "someone", "displayName": "Solidity"}, "BKT-VSX-NAME-001"),
+        ({"publisher": "someone", "displayName": "solid ity!"}, "BKT-VSX-NAME-001"),
+        # A publisher one or two letters from a popular one.
+        ({"publisher": "JuanFBlanco", "displayName": "x"}, "BKT-VSX-NAME-002"),
+        ({"publisher": "juanbIanco", "displayName": "x"}, "BKT-VSX-NAME-002"),
+        ({"publisher": "eamodas", "displayName": "x"}, "BKT-VSX-NAME-002"),
+    ],
+)
+def test_a_look_alike_of_a_popular_extension_is_medium(make_vsix, manifest, rule):
+    findings = scan_artifact(make_vsix(manifest=manifest))
+    assert _rules(findings) == [rule]
+    assert verdict(findings) == "flagged"
+
+
+@pytest.mark.parametrize("display", ["solidity\u200b", "s\u200bol\u200didity", "Py\u2060thon"])
+def test_invisible_characters_in_the_name_are_high(make_vsix, display):
+    findings = scan_artifact(make_vsix(manifest={"publisher": "x", "displayName": display}))
+    assert "BKT-VSX-NAME-003" in _rules(findings)
+    assert any(f.severity.value == "high" for f in findings)
+
+
+@pytest.mark.parametrize(
+    "manifest",
+    [
+        {"publisher": "JuanBlanco", "displayName": "Solidity"},  # the real one
+        {"publisher": "ms-python", "displayName": "Pylance"},
+        {"publisher": "someone", "displayName": "My Tool"},
+        {"publisher": "abc", "displayName": "x"},  # short names are not compared
+    ],
+)
+def test_the_real_publisher_or_an_unrelated_name_is_not_counted(make_vsix, manifest):
+    assert scan_artifact(make_vsix(manifest=manifest)) == []
+
+
 # The uninstall hook.
 
 

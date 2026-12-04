@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- VS Code extensions: a URL at a public IP address or a file-drop, paste or
+  tunnel host anywhere in the extension's JavaScript (`BKT-VSX-NET-001`,
+  `-002`), and look-alikes of the top 1,000 Marketplace extensions: a popular
+  display name from another publisher, a publisher a letter or two off, and
+  characters no editor shows in the name (`BKT-VSX-NAME-001` to `-003`).
+  On DataDog's 122 malicious extensions, 64 are now flagged (was 50); see
+  `eval/vscode-malicious/NOTE.md`.
 - The README is a short how-to. The previous, longer text is in
   [docs/guide.md](docs/guide.md).
 
