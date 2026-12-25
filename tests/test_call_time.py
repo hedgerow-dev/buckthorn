@@ -84,6 +84,19 @@ def test_call_time_is_off_by_default(make_wheel, monkeypatch):
     assert scan_wheel(make_wheel({"pkg/__init__.py": LOADER})) == []
 
 
+def test_call_time_cli_flag_enables_call_time_rules(make_wheel, monkeypatch, capsys):
+    from buckthorn.cli import main
+
+    monkeypatch.setattr(scan, "CALL_TIME", False)
+    wheel = make_wheel({"pkg/__init__.py": LOADER})
+    assert main(["scan", str(wheel)]) == 0
+    capsys.readouterr()
+    assert main(["scan", "--call-time", str(wheel)]) == 1
+    out = capsys.readouterr().out
+    assert "BKT-CALL-001" in out
+    assert "Code that only runs when you call it is not read." not in out
+
+
 def test_a_single_capability_when_called_is_not_flagged(make_wheel, call_time):
     source = "import requests, subprocess\ndef get(u):\n    return requests.get(u)\n"
     source += "def run(c):\n    subprocess.run(c)\n"

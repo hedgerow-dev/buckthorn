@@ -5,7 +5,7 @@ ROOT = Path(__file__).parent.parent
 
 
 def _ids(text: str) -> set[str]:
-    return set(re.findall(r"BKT-[A-Z]+-\d{3}", text))
+    return set(re.findall(r"BKT-(?:[A-Z]+-)+\d{3}", text))
 
 
 def test_every_rule_in_the_code_is_documented():

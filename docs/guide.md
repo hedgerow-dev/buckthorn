@@ -962,13 +962,20 @@ pip install "buckthorn[mcp]"
 buckthorn mcp
 ```
 
-A stdio MCP server with three read-only tools, all returning the same JSON as
+A stdio MCP server with five read-only tools, all returning the same JSON as
 `--format json`:
 
-- `scan_path`: a wheel, sdist or folder of them, no network.
-- `check_release`: a PyPI `name` and `version`. The file this machine would
-  install, fetched and hash-checked as `check` does.
-- `check_mcp_config`: the text of an MCP config, checked as `check` does.
+- `scan_path`: a wheel, sdist, npm tarball, NuGet package, `.vsix` or folder,
+  no network.
+- `check_release`: a PyPI, npm or NuGet `name` and `version` (`ecosystem`
+  defaults to `pypi`). Fetched and hash-checked where the registry provides one.
+- `check_mcp_config`: the text of an MCP config, including Python (`uvx`,
+  `pipx`) and npm (`npx`, `bunx`, `pnpx`, `npm exec`, `pnpm dlx`, `yarn dlx`)
+  servers.
+- `diff_releases`: what an upgrade adds between two local artifacts or specs
+  (`name==version`, `npm:name@version`, `nuget:Id==version`).
+- `check_hf_repo`: the remote code a Hugging Face model repo runs at load with
+  `trust_remote_code=True`.
 
 </details>
 

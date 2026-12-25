@@ -18,8 +18,14 @@ import shlex
 from typing import Any
 
 from buckthorn import js
-from buckthorn.code import FETCHING_COMMAND, channels_in
-from buckthorn.findings import Finding, Severity
+from buckthorn.code import (
+    FETCHING_COMMAND,
+    INVISIBLE_RUN,
+    OBFUSCATED_NAME,
+    OBFUSCATED_NAMES,
+    channels_in,
+)
+from buckthorn.findings import Finding, Severity, line_hashes
 
 MAX_MANIFEST_BYTES = 5 * 1024 * 1024  # the same cap as one Python file
 # Files that make an archive a Python sdist to pip. `npm pack` never writes them
@@ -124,10 +130,41 @@ def scan_npm(stem: str, members: list[tuple[str, bytes]], read: list[Finding]) -
     found += _check_channels(manifest)
     for finding in found:  # every check reads package.json
         finding.file_path = path
-    package = _Package(files, tops, manifest)
+    version = manifest.get("version")
+    version = version.strip().lstrip("=v") if isinstance(version, str) else ""
+    package = _Package(files, tops, manifest, version=version)
     package.install()
     package.load()
     return findings + found + package.findings()
+
+
+def check_manifest_confusion(
+    registry_manifest: dict[str, Any],
+    tarball_manifest: dict[str, Any],
+    path: str = "package/package.json",
+) -> list[Finding]:
+    """BKT-NPM-META-002 when registry and tarball disagree on install scripts.
+
+    Attackers can publish different scripts in the registry packument than in
+    the tarball's package.json ("manifest confusion").
+    """
+    reg_scripts = registry_manifest.get("scripts")
+    tar_scripts = tarball_manifest.get("scripts")
+    reg_scripts = reg_scripts if isinstance(reg_scripts, dict) else {}
+    tar_scripts = tar_scripts if isinstance(tar_scripts, dict) else {}
+    mismatched = []
+    for key in _INSTALL_SCRIPTS:
+        reg_val = reg_scripts.get(key)
+        tar_val = tar_scripts.get(key)
+        reg_norm = reg_val if isinstance(reg_val, str) and reg_val.strip() else ""
+        tar_norm = tar_val if isinstance(tar_val, str) and tar_val.strip() else ""
+        if reg_norm != tar_norm:
+            mismatched.append(key)
+    if not mismatched:
+        return []
+    which = ", ".join(mismatched)
+    message = f"registry manifest and tarball package.json disagree on install scripts ({which})"
+    return [Finding("BKT-NPM-META-002", message, Severity.HIGH, path)]
 
 
 def _load(data: bytes) -> tuple[dict[str, Any] | None, str]:
@@ -286,8 +323,13 @@ def _check_bin(commands: list[str], name: str) -> list[Finding]:
 
 
 def _check_channels(manifest: dict[str, Any]) -> list[Finding]:
-    """BKT-EXFIL-001/002 for a messenger channel in any key or string value."""
-    rules = {"discord": "BKT-EXFIL-001", "telegram": "BKT-EXFIL-002"}
+    """BKT-EXFIL-001..004 for a messenger channel or drop/IP URL in any key or string value."""
+    rules = {
+        "discord": "BKT-EXFIL-001",
+        "telegram": "BKT-EXFIL-002",
+        "public_ip": "BKT-EXFIL-003",
+        "drop_host": "BKT-EXFIL-004",
+    }
     found: dict[str, str] = {}
     todo: list[Any] = [manifest]
     while todo:  # a loop, not recursion: JSON can nest as deep as the parser allows
@@ -352,6 +394,8 @@ _ANYWHERE_RULES = {
     "encoded": ("BKT-NPM-HIDE-002", Severity.LOW),
     "discord": ("BKT-EXFIL-001", Severity.MEDIUM),
     "telegram": ("BKT-EXFIL-002", Severity.MEDIUM),
+    "public_ip": ("BKT-EXFIL-003", Severity.MEDIUM),
+    "drop_host": ("BKT-EXFIL-004", Severity.MEDIUM),
 }
 # exports conditions no runtime loads code from.
 _TYPE_CONDITIONS = frozenset({"types", "typings"})
@@ -388,9 +432,14 @@ class _Package:
     folder; tops gives each one's top folder in the tarball, for findings."""
 
     def __init__(
-        self, files: dict[str, bytes], tops: dict[str, str], manifest: dict[str, Any]
+        self,
+        files: dict[str, bytes],
+        tops: dict[str, str],
+        manifest: dict[str, Any],
+        version: str = "",
     ) -> None:
         self.files, self.tops, self.manifest = files, tops, manifest
+        self.version = version
         name = manifest.get("name")
         self.name = name if isinstance(name, str) else ""
         self._manifests: dict[str, dict[str, Any]] = {"package.json": manifest}
@@ -525,9 +574,10 @@ class _Package:
             message = f"{script} script's inline code does not tokenize ({exc.kind})"
             self.note(message, path)
             return
-        for finding in _code_findings("INSTALL", self.at(path), analysis):
+        for finding in _code_findings("INSTALL", self.at(path), analysis, code, self.version):
             finding.metadata["script"] = script
             finding.metadata.pop("lines", None)  # lines of the inline code, not of package.json
+            finding.metadata.pop("line_hashes", None)
             self.found.append(finding)
         how = f"called at install by the {script} script"
         for spec, names in analysis.loads.items():
@@ -883,10 +933,25 @@ class _Package:
                         state[target] = (whole_, {**known, **added})
                         todo.append(target)
 
-    def findings(self) -> list[Finding]:
+    def findings(self, check_extras: bool = True) -> list[Finding]:
         found = list(self.found)
         for path, (when, analysis) in self.read.items():
-            found += _code_findings(when, self.at(path), analysis)
+            data = self.files[path]
+            found += _code_findings(when, self.at(path), analysis, data, self.version)
+            if check_extras:
+                text = data.decode("utf-8", "replace")
+                if match := INVISIBLE_RUN.search(text):
+                    line = text.count("\n", 0, match.start()) + 1
+                    message = f"holds {len(match.group(0))} characters in a row no editor shows"
+                    found.append(
+                        Finding(
+                            "BKT-NPM-HIDE-003",
+                            message,
+                            Severity.HIGH,
+                            self.at(path),
+                            {"lines": [line]},
+                        )
+                    )
             if analysis.crowded:
                 self.note("a name is bound too many ways to follow every call", path)
             if analysis.dynamic:
@@ -898,6 +963,15 @@ class _Package:
                     "files differ only in case: on a case-insensitive disk one replaces another"
                 )
                 self.note(message, path)
+        if check_extras:
+            for path, data in sorted(self.files.items()):
+                if path.endswith(_JS_EXTENSIONS):
+                    names = set(OBFUSCATED_NAME.findall(data))
+                    if len(names) >= OBFUSCATED_NAMES:
+                        message = f"is obfuscated: {len(names)} names like {min(names).decode()}"
+                        found.append(
+                            Finding("BKT-NPM-HIDE-004", message, Severity.MEDIUM, self.at(path))
+                        )
         seen = set()
         notes = []
         for note in self.notes:  # once each
@@ -924,15 +998,25 @@ def _gyp_commands(text: str) -> list[str]:
     return commands
 
 
-def _code_findings(when: str, path: str, analysis: js.Analysis) -> list[Finding]:
-    """One finding per kind of hit, with every line it was seen on."""
+def _code_findings(
+    when: str, path: str, analysis: js.Analysis, source: bytes | str = "", version: str = ""
+) -> list[Finding]:
+    """One finding per kind of hit, with every line it was seen on and line hashes."""
+    raw = source.decode("utf-8", "replace") if isinstance(source, bytes) else source
+    text = raw.splitlines()
+
+    def where(lines: list[int]) -> dict[str, list]:
+        if not text:
+            return {"lines": lines}
+        return {"lines": lines, "line_hashes": line_hashes(text, lines, version)}
+
     by_kind: dict[str, list] = {}
     for hit in analysis.hits:
         by_kind.setdefault(hit.kind, []).append(hit)
     findings = []
     for kind, hits in by_kind.items():
         details = "; ".join(sorted({h.detail for h in hits}))
-        lines = {"lines": [h.line for h in hits]}
+        lines = where([h.line for h in hits])
         if kind == "native":
             message = f"{details}: native code, not read"
             findings.append(Finding("BKT-SKIP-003", message, Severity.INFO, path, lines))

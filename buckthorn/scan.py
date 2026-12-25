@@ -9,6 +9,8 @@ from __future__ import annotations
 import ast
 import base64
 import configparser
+import contextlib
+import contextvars
 import csv
 import hashlib
 import io
@@ -32,6 +34,7 @@ from typing import IO
 from buckthorn import npm, nuget, vsix
 from buckthorn.code import (
     _LEGACY_COMMANDS,
+    INVISIBLE_RUN,
     Hit,
     Unit,
     analyse,
@@ -44,7 +47,7 @@ from buckthorn.code import (
     not_run_by_pip,
     reaches_setup_py,
 )
-from buckthorn.findings import Finding, Severity
+from buckthorn.findings import Finding, Severity, line_hashes
 
 MAX_MEMBERS = 50_000
 MAX_MEMBER_BYTES = 64 * 1024 * 1024
@@ -55,8 +58,27 @@ MAX_SOURCE_BYTES = 5 * 1024 * 1024  # one Python file parsed with ast
 _FOLLOW_BUDGET = 10
 # Code that runs only when called (functions nothing runs at import, tests,
 # scripts) is read too, and flagged only for a payload-shaped combination
-# (BKT-CALL-*). Off unless BUCKTHORN_CALL_TIME=1.
+# (BKT-CALL-*). Off unless BUCKTHORN_CALL_TIME=1 or --call-time.
 CALL_TIME = os.environ.get("BUCKTHORN_CALL_TIME") == "1"
+_CALL_TIME_VAR: contextvars.ContextVar[bool | None] = contextvars.ContextVar(
+    "buckthorn_call_time", default=None
+)
+
+
+def call_time_enabled() -> bool:
+    """Whether call-time analysis is enabled for the current context."""
+    value = _CALL_TIME_VAR.get()
+    return CALL_TIME if value is None else value
+
+
+@contextlib.contextmanager
+def with_call_time(enabled: bool) -> Iterator[None]:
+    """Temporarily override call-time analysis in the current context."""
+    token = _CALL_TIME_VAR.set(enabled)
+    try:
+        yield
+    finally:
+        _CALL_TIME_VAR.reset(token)
 
 
 def _is_python(name: str, data: bytes) -> bool:
@@ -85,6 +107,14 @@ def read_archive(
     On a limit hit, the members read so far are returned with a BKT-SKIP-002,
     so rules still run on them but the verdict can never be clean.
     """
+    members, findings, _ = _read_archive_with_trailing(path, data)
+    return members, findings
+
+
+def _read_archive_with_trailing(
+    path: Path, data: bytes | None = None
+) -> tuple[list[tuple[str, bytes]], list[Finding], bool]:
+    """read_archive, plus whether a tar has non-zero bytes past where tarfile stopped."""
     name = path.name.lower()
     source: Path | IO[bytes] = path if data is None else io.BytesIO(data)
     try:
@@ -94,10 +124,15 @@ def read_archive(
                 # On Windows zipfile turns \ into / in .filename; pip on Linux keeps it.
                 # orig_filename is the raw name, cut at a NUL as .filename is.
                 named = ((i.orig_filename.split("\0")[0], partial(zf.open, i)) for i in files)
-                return _read_members(path, named)
+                members, findings = _read_members(path, named)
+                return members, findings, False
         if name.endswith(_TAR_SUFFIXES):
             with _open_tar(source) as tf:
-                return _read_members(path, _tar_entries(tf))
+                members, findings = _read_members(path, _tar_entries(tf))
+                trailing = False
+                if not any(f.rule_id == "BKT-SKIP-002" for f in findings):
+                    trailing = _has_trailing_nonzero(tf)
+                return members, findings, trailing
     except (
         zipfile.BadZipFile,
         tarfile.TarError,
@@ -109,9 +144,40 @@ def read_archive(
         OSError,
     ) as exc:
         message = f"could not open archive: {exc}"
-        return [], [Finding("BKT-SKIP-001", message, Severity.INFO, str(path))]
+        return [], [Finding("BKT-SKIP-001", message, Severity.INFO, str(path))], False
     message = "not a wheel or sdist file name"
-    return [], [Finding("BKT-SKIP-001", message, Severity.INFO, str(path))]
+    return [], [Finding("BKT-SKIP-001", message, Severity.INFO, str(path))], False
+
+
+def _has_trailing_nonzero(tf: tarfile.TarFile) -> bool:
+    """True if the open tar stream contains non-zero bytes after tarfile stopped.
+
+    Avoids reopening and decompressing clean tarballs twice for _npm_reads_on.
+    With tarfile's streaming reader (r:*), tf.offset points to the start of the
+    end-of-archive zero blocks (or bad header); for a clean tar the rest is
+    pure zeros up to EOF.
+    """
+    fh = tf.fileobj
+    if fh is None:
+        return False
+    try:
+        pos = fh.tell()
+    except (OSError, AttributeError):
+        return True
+    if pos != tf.offset:
+        try:
+            fh.seek(tf.offset)
+        except (OSError, AttributeError):
+            return True
+    checked = 0
+    while checked < MAX_TOTAL_BYTES:
+        chunk = fh.read(65536)
+        if not chunk:
+            return False
+        if chunk.strip(b"\x00"):
+            return True
+        checked += len(chunk)
+    return True
 
 
 def _open_tar(source: Path | IO[bytes], ignore_zeros: bool = False) -> tarfile.TarFile:
@@ -169,21 +235,29 @@ def _limit(path: Path, detail: str) -> Finding:
     return Finding("BKT-SKIP-002", f"archive limit hit: {detail}", Severity.INFO, str(path))
 
 
-def scan_wheel(path: Path, data: bytes | None = None) -> list[Finding]:
+def scan_wheel(
+    path: Path, data: bytes | None = None, call_time: bool | None = None
+) -> list[Finding]:
     members, findings = read_archive(path, data)
     if not findings:  # integrity needs every member; a cut-short read is already not_verified
         findings.extend(_check_integrity(path.name, members))
     version = split_artifact_name(path.name)[1]
-    findings.extend(check_members(members, _is_pure_wheel(path.name), version))
+    findings.extend(check_members(members, _is_pure_wheel(path.name), version, call_time=call_time))
     return findings
 
 
-def check_members(members: list[tuple[str, bytes]], pure: bool, version: str = "") -> list[Finding]:
+def check_members(
+    members: list[tuple[str, bytes]],
+    pure: bool,
+    version: str = "",
+    call_time: bool | None = None,
+) -> list[Finding]:
     """The per-file rules, for wheel members or files installed in site-packages.
 
     Names are wheel member names, which for installed files are their paths
     relative to site-packages. version, when known, is left out of line hashes.
     """
+    use_call_time = call_time_enabled() if call_time is None else call_time
     names = {name for name, _ in members}
     modules, quiet = _modules_and_quiet_tests(members)
     called, findings = _calls_between(modules, quiet)
@@ -192,7 +266,7 @@ def check_members(members: list[tuple[str, bytes]], pure: bool, version: str = "
         findings.extend(_check_binary(name, data, pure))
         installed = _site_packages_path(name)
         if installed is None:
-            if CALL_TIME and _is_python(name, data):
+            if use_call_time and _is_python(name, data):
                 findings.extend(_call_findings(name, data, whole_file=True))
             continue
         if "/" not in installed and installed.endswith(".pth"):
@@ -204,7 +278,7 @@ def check_members(members: list[tuple[str, bytes]], pure: bool, version: str = "
             entry = called.get(name, {})
             found = _code_findings("IMPORT", name, data, True, entry=entry, version=version)
             findings.extend(found[0])
-            if CALL_TIME:
+            if use_call_time:
                 findings.extend(_call_findings(name, data, entry, whole_file=name in quiet))
         elif installed.endswith(".pyc"):
             findings.extend(_check_pyc(name, data, names))
@@ -624,7 +698,9 @@ def _check_integrity(filename: str, members: list[tuple[str, bytes]]) -> list[Fi
     return findings
 
 
-def scan_artifact(path: Path, data: bytes | None = None) -> list[Finding]:
+def scan_artifact(
+    path: Path, data: bytes | None = None, call_time: bool | None = None
+) -> list[Finding]:
     """A wheel or a NuGet package by its name; a tar is an npm tarball or an
     sdist by what it holds.
 
@@ -632,8 +708,8 @@ def scan_artifact(path: Path, data: bytes | None = None) -> list[Finding]:
     only names it (its kind, and where findings point). Pass the bytes a hash
     was checked on, so a file swapped on disk after the check is not read."""
     if path.name.lower().endswith(".whl"):
-        return scan_wheel(path, data)
-    members, findings = read_archive(path, data)
+        return scan_wheel(path, data, call_time=call_time)
+    members, findings, trailing = _read_archive_with_trailing(path, data)
     name = path.name.lower()
     if name.endswith(".nupkg"):
         if any(f.rule_id == "BKT-SKIP-001" for f in findings):
@@ -645,9 +721,11 @@ def scan_artifact(path: Path, data: bytes | None = None) -> list[Finding]:
         return vsix.scan_vsix(members, findings)
     shape = npm.shape(members, name.endswith(".tgz")) if name.endswith(_TAR_SUFFIXES) else "sdist"
     if shape == "sdist":
-        return scan_sdist(path, (members, findings))
+        return scan_sdist(path, (members, findings), call_time=call_time)
     # Members past a limit, or past where tarfile stops and npm reads on, are unseen.
-    cut_short = any(f.rule_id == "BKT-SKIP-002" for f in findings) or _npm_reads_on(path, data)
+    cut_short = any(f.rule_id == "BKT-SKIP-002" for f in findings) or (
+        trailing and _npm_reads_on(path, data)
+    )
     if shape == "npm" and not cut_short:
         return npm.scan_npm(_sdist_stem(path.name), members, findings)
     # Read it both ways, so neither reading hides what the other finds.
@@ -658,7 +736,11 @@ def scan_artifact(path: Path, data: bytes | None = None) -> list[Finding]:
     )
     gap = Finding("BKT-SKIP-001", message, Severity.INFO, str(path))
     stem = _sdist_stem(path.name)
-    return scan_sdist(path, (members, findings)) + npm.scan_npm(stem, members, []) + [gap]
+    return (
+        scan_sdist(path, (members, findings), call_time=call_time)
+        + npm.scan_npm(stem, members, [])
+        + [gap]
+    )
 
 
 def _npm_reads_on(path: Path, data: bytes | None = None) -> bool:
@@ -720,7 +802,9 @@ def sdist_metadata(path: Path) -> tuple[str, str] | None:
 
 
 def scan_sdist(
-    path: Path, read: tuple[list[tuple[str, bytes]], list[Finding]] | None = None
+    path: Path,
+    read: tuple[list[tuple[str, bytes]], list[Finding]] | None = None,
+    call_time: bool | None = None,
 ) -> list[Finding]:
     """Install-time code in an sdist, and PKG-INFO.
 
@@ -730,6 +814,7 @@ def scan_sdist(
     The modules of the sdist's packages are read as import-time code. read is
     read_archive's result, when the caller already has it.
     """
+    use_call_time = call_time_enabled() if call_time is None else call_time
     members, findings = read if read is not None else read_archive(path)
     complete = not findings
     # Names as an unpacker sees them: ./ and ../ resolved, a leading / dropped
@@ -792,7 +877,7 @@ def scan_sdist(
             setup_found = found
         else:
             findings.extend(found)
-        if CALL_TIME and top_level_only:  # a file setup.py execs: its functions too
+        if use_call_time and top_level_only:  # a file setup.py execs: its functions too
             findings.extend(_call_findings(name, files[name]))
         for path in exec_files:
             if at(path) not in {queued for queued, _ in queue}:
@@ -861,7 +946,7 @@ def scan_sdist(
         how = called.get(name, {}) | entry.get(name, {})
         found = _code_findings("INSTALL", name, files[name], True, entry=how, version=version)
         findings.extend(found[0])
-        if CALL_TIME:
+        if use_call_time:
             findings.extend(_call_findings(name, files[name], how))
     read = set(whole) | beside | entry.keys()
     if setup in files:
@@ -885,9 +970,9 @@ def scan_sdist(
             found = _code_findings("IMPORT", name, files[name], True, entry=how, version=version)
             _quieten(found[0], quiet)
             findings.extend(found[0])
-            if CALL_TIME:
+            if use_call_time:
                 findings.extend(_call_findings(name, files[name], called.get(name, {})))
-    if CALL_TIME:  # tests, docs, examples and scripts: all of it runs only when called
+    if use_call_time:  # tests, docs, examples and scripts: all of it runs only when called
         done = read.union(package_modules)
         for name in sorted(files):
             if name not in done and _is_python(name, files[name]):
@@ -1092,6 +1177,8 @@ _CODE_RULES = {
     "encoded": ("BKT-HIDE-002", Severity.LOW),
     "discord": ("BKT-EXFIL-001", Severity.MEDIUM),
     "telegram": ("BKT-EXFIL-002", Severity.MEDIUM),
+    "public_ip": ("BKT-EXFIL-003", Severity.MEDIUM),
+    "drop_host": ("BKT-EXFIL-004", Severity.MEDIUM),
 }
 _WHEN = {"INSTALL": "at install", "IMPORT": "at import"}
 
@@ -1140,15 +1227,17 @@ def _code_findings(
         if not by_kind[kind]:
             del by_kind[kind]
     findings = []
-    text = source.decode("utf-8", "replace").splitlines()
+    raw_text = source.decode("utf-8", "replace")
+    text = raw_text.splitlines()
+    if match := INVISIBLE_RUN.search(raw_text):
+        line = raw_text.count("\n", 0, match.start()) + 1
+        message = f"holds {len(match.group(0))} characters in a row no editor shows"
+        findings.append(Finding("BKT-HIDE-005", message, Severity.HIGH, name, {"lines": [line]}))
 
     def where(lines: list[int]) -> dict[str, list]:
         # A hash of each line's text, so diff can tell one call from another of a
         # kind. A hash, not the text: a line can hold a token, and reports never do.
-        code = [text[n - 1].strip() if 0 < n <= len(text) else "" for n in lines]
-        if "." in version:  # a line naming the package's own version is the same line
-            code = [c.replace(version, "") for c in code]
-        return {"lines": lines, "line_hashes": [_line_hash(c) for c in code]}
+        return {"lines": lines, "line_hashes": line_hashes(text, lines, version)}
 
     for kind, kind_hits in by_kind.items():
         rule, severity = _CODE_RULES[kind]
@@ -1169,10 +1258,6 @@ def _code_findings(
         rule = _CODE_RULES[kind][0].format(when=when)
         findings.append(Finding(rule, message, Severity.INFO, name, where(lines)))
     return findings, exec_files
-
-
-def _line_hash(line: str) -> str:
-    return hashlib.sha256(line.encode("utf-8", "replace")).hexdigest()[:16]
 
 
 def _skipped(spans: Sequence[tuple[int, int, str | None]], line: int) -> str | None:

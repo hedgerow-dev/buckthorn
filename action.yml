@@ -12,8 +12,16 @@ inputs:
   lockfile:
     description: >-
       Path to a requirements.txt with hashes, uv.lock, poetry.lock,
-      package-lock.json, packages.lock.json or packages.config (preview).
+      package-lock.json, yarn.lock, pnpm-lock.yaml, packages.lock.json or
+      packages.config (preview).
     required: true
+  base-lockfile:
+    description: >-
+      Optional base lockfile path. When set, runs buckthorn diff against
+      lockfile to report only newly added packages and new findings in upgrades.
+      Note: receipt and attest apply to full check runs, not base-lockfile diffs.
+    required: false
+    default: ""
   python-version:
     description: >-
       The Python your project installs with (3.11 or later). The check reads
@@ -126,6 +134,7 @@ runs:
       env:
         CACHE_DIR: ${{ inputs.cache == 'true' && hashFiles(inputs.lockfile) != '' && format('{0}/buckthorn-cache/{1}', runner.temp, hashFiles(inputs.lockfile)) || '' }}
         LOCKFILE: ${{ inputs.lockfile }}
+        BASE_LOCKFILE: ${{ inputs.base-lockfile }}
         ALLOWLIST: ${{ inputs.allowlist }}
         ALL_FILES: ${{ inputs.all-files }}
         ALLOW_NOT_VERIFIED: ${{ inputs.allow-not-verified }}
@@ -140,7 +149,11 @@ runs:
         if [ -n "$RECEIPT" ]; then
           rm -f -- "$RECEIPT"
         fi
-        args=(check --format sarif --output "$OUTPUT")
+        if [ -n "$BASE_LOCKFILE" ]; then
+          args=(diff --format sarif --output "$OUTPUT")
+        else
+          args=(check --format sarif --output "$OUTPUT")
+        fi
         if [ -n "$RECEIPT" ]; then
           args+=(--receipt "$RECEIPT")
         fi
@@ -153,15 +166,19 @@ runs:
         if [ -n "$CACHE_DIR" ]; then
           args+=(--cache-dir "$CACHE_DIR")
         fi
-        if [ -n "$MIN_AGE" ]; then
+        if [ -n "$MIN_AGE" ] && [ -z "$BASE_LOCKFILE" ]; then
           args+=(--min-age "$MIN_AGE")
         fi
         if [ "$ALLOW_NOT_VERIFIED" = "true" ]; then
           args+=(--allow-not-verified)
         fi
         # Last, after --: a lockfile path starting with - is never read as an option.
-        args+=(-- "$LOCKFILE")
-        buckthorn "${args[@]}"
+        if [ -n "$BASE_LOCKFILE" ]; then
+          buckthorn "${args[@]}" -- "$BASE_LOCKFILE" "$LOCKFILE"
+        else
+          args+=(-- "$LOCKFILE")
+          buckthorn "${args[@]}"
+        fi
 
     # The same signing steps as Hayward's action. actions/attest builds and signs
     # the in-toto statement itself, from a predicate file and a checksums file of

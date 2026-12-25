@@ -89,7 +89,12 @@ _RUNS_LATER = re.compile(
 )
 # SDKs the .NET SDK ships. Any other MSBuild may fetch from NuGet and import.
 _INBOX_SDK = re.compile(r"\s*Microsoft\.NET\.Sdk(?:\.[A-Za-z]+)*\s*(?:/|$)", re.IGNORECASE)
-_CHANNEL_RULES = {"discord": "BKT-EXFIL-001", "telegram": "BKT-EXFIL-002"}
+_CHANNEL_RULES = {
+    "discord": "BKT-EXFIL-001",
+    "telegram": "BKT-EXFIL-002",
+    "public_ip": "BKT-EXFIL-003",
+    "drop_host": "BKT-EXFIL-004",
+}
 
 # Member names by key: unescaped as NuGet unpacks them (%2F is /), \ as /, in
 # lower case. Each key holds every copy: a zip can hold a name twice.

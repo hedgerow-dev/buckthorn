@@ -159,6 +159,8 @@ def test_precommit_hook_files_pattern_matches_what_check_reads():
         "sub/uv.lock",
         "package-lock.json",
         "web/npm-shrinkwrap.json",
+        "yarn.lock",
+        "pnpm-lock.yaml",
         "src/App/packages.lock.json",
         "packages.config",
     ]:
@@ -169,7 +171,6 @@ def test_precommit_hook_files_pattern_matches_what_check_reads():
         "notes.txt",
         "uv.lock.orig",
         "package.json",
-        "yarn.lock",
         "packages.config.bak",
         "App.csproj",
     ]:
@@ -213,3 +214,99 @@ def test_sarif_names_the_line_and_keeps_rule_text_generic(make_wheel, capsys):
     for rule in run["tool"]["driver"]["rules"]:
         assert rule["shortDescription"]["text"] == rule["id"]
         assert rule["helpUri"].endswith("docs/rules.md")
+
+
+def test_acknowledge_unverified_requires_exact_hash_and_keeps_receipt(tmp_path, capsys):
+    import hashlib
+
+    bad = tmp_path / "pkg-1.0-py3-none-any.whl"
+    bad.write_bytes(b"nope")
+    sha = hashlib.sha256(b"nope").hexdigest()
+    receipt = tmp_path / "receipt.json"
+    allow = tmp_path / "allow.json"
+    allow.write_text(
+        json.dumps(
+            {
+                "allow": [],
+                "acknowledge_unverified": [
+                    {
+                        "rule": "BKT-SKIP-001",
+                        "package": "pkg",
+                        "version": "1.0",
+                        "sha256": sha,
+                        "reason": "reviewed corrupt fixture",
+                    }
+                ],
+            }
+        )
+    )
+    assert main(["scan", "--allowlist", str(allow), "--receipt", str(receipt), str(bad)]) == 0
+    # Receipt is taken before allowlist/acknowledgements, so coverage_gaps remain.
+    stmt = json.loads(receipt.read_text())
+    assert stmt["predicate"]["artifacts"]["pkg-1.0-py3-none-any.whl"]["coverage_gaps"] == [
+        "BKT-SKIP-001"
+    ]
+    # Changing the bytes invalidates the acknowledgement immediately.
+    bad.write_bytes(b"different")
+    assert main(["scan", "--allowlist", str(allow), str(bad)]) == 1
+
+
+def test_allowlist_ecosystem_filter_narrows_matches(tmp_path, make_wheel):
+    wheel = make_wheel({"x.pth": "import os\n"}, "pkg-1.0-py3-none-any.whl")
+    npm_allow = tmp_path / "npm.json"
+    npm_allow.write_text(
+        json.dumps(
+            {
+                "allow": [
+                    {
+                        "rule": "BKT-PTH-001",
+                        "package": "pkg",
+                        "ecosystem": "npm",
+                        "reason": "npm only",
+                    }
+                ]
+            }
+        )
+    )
+    py_allow = tmp_path / "py.json"
+    py_allow.write_text(
+        json.dumps(
+            {
+                "allow": [
+                    {
+                        "rule": "BKT-PTH-001",
+                        "package": "pkg",
+                        "ecosystem": "pypi",
+                        "reason": "py ok",
+                    }
+                ]
+            }
+        )
+    )
+    assert main(["scan", "--allowlist", str(npm_allow), str(wheel)]) == 1
+    assert main(["scan", "--allowlist", str(py_allow), str(wheel)]) == 0
+
+
+def test_acknowledge_unverified_validation_errors(tmp_path, make_wheel):
+    wheel = make_wheel({"pkg/__init__.py": "x = 1\n"})
+    bad_entries = [
+        {
+            "rule": "BKT-PTH-001",
+            "package": "pkg",
+            "version": "1.0",
+            "sha256": "a" * 64,
+            "reason": "x",
+        },
+        {
+            "rule": "BKT-SKIP-001",
+            "package": "pkg",
+            "version": "1.0",
+            "sha256": "short",
+            "reason": "x",
+        },
+        {"rule": "BKT-SKIP-001", "package": "pkg", "sha256": "a" * 64, "reason": "missing version"},
+    ]
+    for entry in bad_entries:
+        allow = tmp_path / "allow.json"
+        allow.write_text(json.dumps({"allow": [], "acknowledge_unverified": [entry]}))
+        assert main(["scan", "--allowlist", str(allow), str(wheel)]) == 2

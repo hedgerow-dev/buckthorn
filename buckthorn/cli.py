@@ -25,6 +25,7 @@ from importlib.metadata import version
 from pathlib import Path
 
 from buckthorn import hf, init, lock, mcp_config, osv
+from buckthorn import scan as scan_mod
 from buckthorn.env import scan_env
 from buckthorn.findings import COVERAGE_RULE_IDS, Finding, Result, Severity, new_findings
 from buckthorn.scan import CALL_TIME, SCAN_SUFFIXES, scan_artifact, split_artifact_name
@@ -44,14 +45,15 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="buckthorn",
         description=(
-            "Static checks for Python and npm packages. Nothing is installed, imported or run."
+            "Static checks for Python, npm, NuGet, VS Code extensions, MCP configs and "
+            "Hugging Face remote code. Nothing is installed, imported or run."
         ),
     )
     parser.add_argument("--version", action="version", version=f"buckthorn {version('buckthorn')}")
     sub = parser.add_subparsers(dest="command", required=True)
     scan = sub.add_parser(
         "scan",
-        help="scan wheels, sdists and npm tarballs, folders of them, or a model folder's code",
+        help="scan wheels, sdists, npm tarballs, NuGet, VS Code extensions or model folders",
     )
     scan.add_argument(
         "target",
@@ -70,8 +72,8 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         nargs="+",
         help="requirements.txt with hashes, uv.lock, poetry.lock, package-lock.json, "
-        "npm-shrinkwrap.json, packages.lock.json, packages.config, or an agent's MCP config "
-        "(.mcp.json, mcp.json, claude_desktop_config.json)",
+        "npm-shrinkwrap.json, yarn.lock, pnpm-lock.yaml, packages.lock.json, packages.config, "
+        "or an agent's MCP config (.mcp.json, mcp.json, claude_desktop_config.json)",
     )
     check.add_argument(
         "--cache-dir",
@@ -87,13 +89,27 @@ def main(argv: list[str] | None = None) -> int:
     _add_osv_arguments(check)
     _add_min_age_argument(check)
     _add_report_arguments(check)
-    diff = sub.add_parser("diff", help="report only what an upgrade adds")
-    diff.add_argument("old", help="the version you have: a wheel or sdist, or name==version")
-    diff.add_argument("new", help="the version you are moving to, the same way")
+    diff = sub.add_parser("diff", help="report only what an upgrade or lockfile change adds")
+    diff.add_argument(
+        "old",
+        help=(
+            "old artifact, lockfile, or spec (name==version, npm:name@version, nuget:Id==version)"
+        ),
+    )
+    diff.add_argument("new", help="new artifact, lockfile, or package spec, the same way")
     diff.add_argument("--cache-dir", type=Path, metavar="DIR", help="keep downloads here")
+    diff.add_argument(
+        "--all-files",
+        action="store_true",
+        help="for lockfile diffs, check every pinned file, not only this machine's",
+    )
     _add_report_arguments(diff)
-    env = sub.add_parser("env", help="scan an installed environment in place")
-    env.add_argument("path", type=Path, help="a virtualenv, or a site-packages folder")
+    env = sub.add_parser("env", help="scan an installed environment or IDE extensions folder")
+    env.add_argument(
+        "path",
+        type=Path,
+        help="a virtualenv, site-packages folder, or VS Code / Cursor extensions folder",
+    )
     _add_report_arguments(env)
     hub = sub.add_parser(
         "hf", help="read the code a Hugging Face model repo runs at load with trust_remote_code"
@@ -270,37 +286,57 @@ def main(argv: list[str] | None = None) -> int:
 
         serve()
         return 0
+    call_time_ctx = scan_mod.with_call_time(True) if args.call_time else contextlib.nullcontext()
     try:
-        allow = _load_allowlist(args.allowlist) if args.allowlist else []
-        if args.command == "check":
-            with _osv_state(args.osv) as args.osv_state:
-                args.osv_state.require({e for path in args.lockfile for e in lock.ecosystems(path)})
-                hold = _hold(args.min_age)
-                held = _known_malware(args.osv_state, allow, hold)
-                unheld = _known_malware(args.osv_state, allow)
-                results = []
-                for path in args.lockfile:
-                    # npm gives a release's time only in its whole registry document
-                    # (tens of MB for some), so npm lockfile pins are not held.
-                    npm = path.name in lock.NPM_LOCKFILES
-                    if hold and npm:
-                        note = "the release-age hold is not applied to npm lockfiles"
-                        print(_printable(f"buckthorn: {path}: {note}"), file=sys.stderr)
-                    results += _check_lockfile(
-                        path,
-                        args.cache_dir,
-                        args.all_files,
-                        known_malware=unheld if npm else held,
-                        held=bool(hold),
+        allow, ack = _load_allowlist_file(args.allowlist) if args.allowlist else ([], [])
+        with call_time_ctx:
+            if args.command == "check":
+                with _osv_state(args.osv) as args.osv_state:
+                    args.osv_state.require(
+                        {e for path in args.lockfile for e in lock.ecosystems(path)}
                     )
-        elif args.command == "diff":
-            results = [_diff(args.old, args.new, args.cache_dir)]
-        elif args.command == "env":
-            results = _env(args.path)
-        elif args.command == "hf":
-            results = [_hf(spec) for spec in args.repo]
-        else:
-            results = [scan_file(path) for path in artifacts(args.target)]
+                    hold = _hold(args.min_age)
+                    held = _known_malware(args.osv_state, allow, hold)
+                    unheld = _known_malware(args.osv_state, allow)
+                    results = []
+                    for path in args.lockfile:
+                        # npm gives a release's time only in its whole registry document
+                        # (tens of MB for some), so npm lockfile pins are not held.
+                        npm = path.name in lock.NPM_LOCKFILES
+                        if hold and npm:
+                            note = "the release-age hold is not applied to npm lockfiles"
+                            print(_printable(f"buckthorn: {path}: {note}"), file=sys.stderr)
+                        results += _check_lockfile(
+                            path,
+                            args.cache_dir,
+                            args.all_files,
+                            known_malware=unheld if npm else held,
+                            held=bool(hold),
+                        )
+            elif args.command == "diff":
+                old_p, new_p = Path(args.old), Path(args.new)
+                if (
+                    old_p.is_file()
+                    and new_p.is_file()
+                    and lock.is_lockfile(old_p)
+                    and lock.is_lockfile(new_p)
+                ):
+                    try:
+                        results = lock.diff_lockfiles(
+                            old_p, new_p, cache_dir=args.cache_dir, all_files=args.all_files
+                        )
+                    except (ValueError, UnicodeDecodeError, OSError) as exc:
+                        raise InputError(f"{new_p}: {exc}") from exc
+                    for r in results:
+                        r.source = str(new_p)
+                else:
+                    results = [_diff(args.old, args.new, args.cache_dir)]
+            elif args.command == "env":
+                results = _env(args.path)
+            elif args.command == "hf":
+                results = [_hf(spec) for spec in args.repo]
+            else:
+                results = [scan_file(path) for path in artifacts(args.target)]
     except (InputError, osv.SnapshotError) as exc:
         print(_printable(f"buckthorn: {exc}"), file=sys.stderr)
         osv_state = getattr(args, "osv_state", None)
@@ -319,11 +355,14 @@ def main(argv: list[str] | None = None) -> int:
         except OSError as exc:
             print(f"buckthorn: could not write {args.receipt}: {exc}", file=sys.stderr)
             return 2
-    _apply_allowlist(results, allow)
+    _apply_allowlist(results, allow, ack)
     if args.write_allowlist:
         accepted = _baseline(results)
         try:
-            text = json.dumps({"allow": allow + accepted}, indent=2) + "\n"
+            payload: dict[str, object] = {"allow": allow + accepted}
+            if ack:
+                payload["acknowledge_unverified"] = ack
+            text = json.dumps(payload, indent=2) + "\n"
             _write(args.write_allowlist, text)
         except OSError as exc:
             print(f"buckthorn: could not write {args.write_allowlist}: {exc}", file=sys.stderr)
@@ -536,15 +575,46 @@ def _receipt(results: list[Result], command: str) -> dict:
     }
 
 
+_ECOSYSTEMS = frozenset({"pypi", "npm", "nuget", "vsix", "hf"})
+_SHA256_HEX = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+def _ecosystem_of(path: str) -> str:
+    lower = path.lower()
+    if lower.endswith(".tgz"):
+        return "npm"
+    if lower.endswith(".nupkg"):
+        return "nuget"
+    if lower.endswith(".vsix"):
+        return "vsix"
+    if "@" in path and not path.startswith("@") and not lower.endswith(SCAN_SUFFIXES):
+        return "hf"
+    return "pypi"
+
+
 def _load_allowlist(path: Path) -> list[dict[str, str]]:
-    """Entries of {"allow": [...]}: rule and package required, file and version optional,
-    and a reason always. Coverage gaps cannot be allowed: they mean nothing was read."""
+    """Entries of {"allow": [...]}: rule and package required, file, version and
+    ecosystem optional, and a reason always. Coverage gaps cannot be allowed."""
+    return _load_allowlist_file(path)[0]
+
+
+def _load_allowlist_file(path: Path) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+    """Load {"allow": [...], "acknowledge_unverified": [...]}.
+
+    Coverage gaps cannot go in "allow". A coverage gap may be acknowledged in
+    "acknowledge_unverified" only when pinned to rule, package, version, and
+    exact 64-hex sha256.
+    """
     try:
-        entries = json.loads(lock.read_lockfile_text(path))["allow"]
+        data = json.loads(lock.read_lockfile_text(path))
+        entries = data["allow"]
+        acks = data.get("acknowledge_unverified", [])
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise InputError(f"allowlist {path}: {exc}") from exc
     if not isinstance(entries, list):
         raise InputError(f"allowlist {path}: 'allow' must be a list")
+    if not isinstance(acks, list):
+        raise InputError(f"allowlist {path}: 'acknowledge_unverified' must be a list")
     for n, entry in enumerate(entries, 1):
         if not isinstance(entry, dict) or not all(
             isinstance(entry.get(key), str) and entry[key].strip()
@@ -553,7 +623,34 @@ def _load_allowlist(path: Path) -> list[dict[str, str]]:
             raise InputError(f"allowlist {path}: entry {n} needs a rule, a package and a reason")
         if entry["rule"] in COVERAGE_RULE_IDS:
             raise InputError(f"allowlist {path}: entry {n}: {entry['rule']} cannot be allowed")
-    return entries
+        if "ecosystem" in entry and entry["ecosystem"] not in _ECOSYSTEMS:
+            raise InputError(
+                f"allowlist {path}: entry {n}: unknown ecosystem {entry['ecosystem']!r}"
+            )
+    for n, entry in enumerate(acks, 1):
+        if not isinstance(entry, dict) or not all(
+            isinstance(entry.get(key), str) and entry[key].strip()
+            for key in ("rule", "package", "version", "sha256", "reason")
+        ):
+            raise InputError(
+                f"allowlist {path}: acknowledge_unverified {n} needs rule, package, "
+                "version, sha256 and reason"
+            )
+        if entry["rule"] not in COVERAGE_RULE_IDS:
+            raise InputError(
+                f"allowlist {path}: acknowledge_unverified {n}: {entry['rule']} is not a "
+                "coverage gap"
+            )
+        if not _SHA256_HEX.fullmatch(entry["sha256"]):
+            raise InputError(
+                f"allowlist {path}: acknowledge_unverified {n}: sha256 must be 64 hex chars"
+            )
+        if "ecosystem" in entry and entry["ecosystem"] not in _ECOSYSTEMS:
+            raise InputError(
+                f"allowlist {path}: acknowledge_unverified {n}: unknown ecosystem "
+                f"{entry['ecosystem']!r}"
+            )
+    return entries, acks
 
 
 def _package_of(result: Result) -> tuple[str, str]:
@@ -614,9 +711,16 @@ def _baseline(results: list[Result]) -> list[dict[str, str]]:
     return entries
 
 
-def _apply_allowlist(results: list[Result], entries: list[dict[str, str]]) -> None:
+def _apply_allowlist(
+    results: list[Result],
+    entries: list[dict[str, str]],
+    acks: list[dict[str, str]] | None = None,
+) -> None:
+    ack_entries = acks or []
     for result in results:
         package, release = _package_of(result)
+        ecosystem = result.ecosystem or _ecosystem_of(result.path)
+        sha = result.sha256.lower()
         kept = []
         for finding in result.findings:
             if finding.rule_id in (osv.RULE, lock.AGE_RULE):  # on the hit itself, not this result
@@ -627,20 +731,40 @@ def _apply_allowlist(results: list[Result], entries: list[dict[str, str]]) -> No
                     result.allowed.append((finding, reason))
                 continue
             file = _allow_file(finding, release)
-            reason = next(
-                (
-                    e["reason"]
-                    for e in entries
-                    if e["rule"] == finding.rule_id
-                    and package
-                    and _same_package(e["package"], package, result.path)
-                    and e.get("version", release) == release
-                    and fnmatch.fnmatchcase(file, e.get("file", "*"))
-                    # code fetched from another repo's main branch is never allowed
-                    and not ("@" in result.path and "@" in finding.file_path)
-                ),
-                None,
-            )
+            if finding.rule_id in COVERAGE_RULE_IDS:
+                reason = next(
+                    (
+                        e["reason"]
+                        for e in ack_entries
+                        if e["rule"] == finding.rule_id
+                        and package
+                        and release
+                        and sha
+                        and e["sha256"].lower() == sha
+                        and _same_package(e["package"], package, result.path)
+                        and e["version"] == release
+                        and ("ecosystem" not in e or e["ecosystem"] == ecosystem)
+                        and fnmatch.fnmatchcase(file, e.get("file", "*"))
+                        and not ("@" in result.path and "@" in finding.file_path)
+                    ),
+                    None,
+                )
+            else:
+                reason = next(
+                    (
+                        e["reason"]
+                        for e in entries
+                        if e["rule"] == finding.rule_id
+                        and package
+                        and _same_package(e["package"], package, result.path)
+                        and e.get("version", release) == release
+                        and ("ecosystem" not in e or e["ecosystem"] == ecosystem)
+                        and fnmatch.fnmatchcase(file, e.get("file", "*"))
+                        # code fetched from another repo's main branch is never allowed
+                        and not ("@" in result.path and "@" in finding.file_path)
+                    ),
+                    None,
+                )
             if reason is None:
                 kept.append(finding)
             else:
@@ -687,19 +811,41 @@ def _diff(old_arg: str, new_arg: str, cache_dir: Path | None) -> Result:
 
 
 def _resolve(arg: str, cache_dir: Path | None) -> tuple[Result, str]:
-    """Scan a local artifact, or fetch name==version from PyPI. Also returns the version."""
+    """Scan a local artifact, or fetch from PyPI, npm or NuGet. Also returns the version."""
     path = Path(arg)
     if path.is_file():
         return scan_file(path), split_artifact_name(path.name)[1]
-    if "==" not in arg:
-        raise InputError(f"{arg}: no such file, and not name==version")
-    name, _, version = arg.partition("==")
+    lower = arg.lower()
     try:
-        return lock.scan_release(
-            name.strip(), version.strip(), cache_dir=cache_dir
-        ), version.strip()
+        if lower.startswith("npm:"):
+            name, version = lock.split_npm_spec(arg[4:])
+            if not version:
+                raise InputError(f"{arg}: expected npm:name@version")
+            resolved_ver, result = lock.scan_npm_release(name, version, cache_dir=cache_dir)
+            return result, resolved_ver
+        if lower.startswith("nuget:"):
+            spec = arg[6:].strip()
+            sep = "==" if "==" in spec else "@" if "@" in spec else ""
+            if not sep:
+                raise InputError(f"{arg}: expected nuget:Id==version or nuget:Id@version")
+            name, _, version = spec.partition(sep)
+            version = version.strip()
+            return lock.scan_nuget_release(name.strip(), version, cache_dir=cache_dir), version
+        if lower.startswith("pypi:"):
+            arg = arg[5:].strip()
+        if "==" in arg:
+            name, _, version = arg.partition("==")
+            version = version.strip()
+            return lock.scan_release(name.strip(), version, cache_dir=cache_dir), version
+        name, version = lock.split_npm_spec(arg)
+        if version:
+            resolved_ver, result = lock.scan_npm_release(name, version, cache_dir=cache_dir)
+            return result, resolved_ver
     except lock.FetchError as exc:
         raise InputError(f"{arg}: {exc}") from exc
+    raise InputError(
+        f"{arg}: no such file, and not name==version, npm:name@version or nuget:Id==version"
+    )
 
 
 def _check_lockfile(
@@ -822,6 +968,11 @@ def _add_report_arguments(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help="exit 0 when something could not be fully read (default: treat it as flagged)",
     )
+    parser.add_argument(
+        "--call-time",
+        action="store_true",
+        help="also check payload-shaped combinations in code that runs only when called",
+    )
 
 
 def artifacts(targets: list[Path]) -> list[Path]:
@@ -903,7 +1054,11 @@ def _report(results: list[Result], args: argparse.Namespace, to_file: bool = Fal
         }
         summary = ", ".join(f"{n} {v}" for v, n in counts.items() if n)
         print(f"\n{len(results)} scanned: {summary}")
-        if counts["clean"] and args.command in ("scan", "check", "env") and not CALL_TIME:
+        if (
+            counts["clean"]
+            and args.command in ("scan", "check", "env")
+            and not (CALL_TIME or args.call_time)
+        ):
             print(
                 "clean: nothing flagged in what runs at install, at start-up or at import. "
                 "Code that only runs when you call it is not read."

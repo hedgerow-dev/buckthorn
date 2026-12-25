@@ -6,6 +6,7 @@ other. Kept local for now rather than depending on `hayward`.
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
@@ -73,6 +74,7 @@ class Result:
     findings: list[Finding]
     allowed: list[tuple[Finding, str]] = field(default_factory=list)  # (finding, reason)
     source: str = ""  # the file in the repository it came from (a lockfile), if any
+    ecosystem: str = ""  # explicit ecosystem override (e.g. "vsix" for IDE env scans)
 
     @property
     def verdict(self) -> str:
@@ -102,3 +104,13 @@ def new_findings(
 
     seen = {key(f, old_version) for f in old}
     return [f for f in new if f.rule_id in COVERAGE_RULE_IDS or key(f, new_version) not in seen]
+
+
+def line_hashes(lines_of_text: list[str], line_numbers: list[int], version: str = "") -> list[str]:
+    """Short sha256 hashes of source lines so diff detects changed calls without leaking text."""
+    code = [
+        lines_of_text[n - 1].strip() if 0 < n <= len(lines_of_text) else "" for n in line_numbers
+    ]
+    if "." in version:
+        code = [c.replace(version, "") for c in code]
+    return [hashlib.sha256(c.encode("utf-8", "replace")).hexdigest()[:16] for c in code]

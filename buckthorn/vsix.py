@@ -11,12 +11,13 @@ already in memory (see scan.read_archive), never run.
 
 from __future__ import annotations
 
-import ipaddress
 import posixpath
 import re
 from typing import Any
 
 from buckthorn import npm
+from buckthorn.code import DROP_URL, INVISIBLE_RUN, IP_URL, OBFUSCATED_NAME, OBFUSCATED_NAMES
+from buckthorn.code import is_public_ip as _public
 from buckthorn.findings import Finding, Severity
 from buckthorn.vsx_popular import POPULAR
 
@@ -24,34 +25,13 @@ _TOP = "extension"
 _MANIFEST = f"{_TOP}/package.json"
 _CALLED = ("activate", "deactivate")
 _NAMES_ACTIVATE = re.compile(rb"\bactivate\b")
-# javascript-obfuscator renames every identifier to _0x and a hex number; no
-# minifier does. Ten distinct ones is far past chance.
-_OBFUSCATED_NAME = re.compile(rb"\b_0x[0-9a-f]{4,6}\b")
-_OBFUSCATED_NAMES = 10
 # Scripts a shell runs. An extension that ships one and names it in its code
 # is set to run it (as the QuantumCodeLabs themes run scripts/run.bat). In the
 # top 100 Open VSX extensions 13 did, all language tools (eval/vscode-malicious):
 # medium only for an extension that is otherwise a theme, which needs none.
 _SCRIPTS = (".bat", ".cmd", ".ps1", ".vbs", ".sh")
-# Where a payload is fetched from or data sent: a URL to a public IP address
-# (14 of DataDog's 122 malicious extensions, 1 of the top 100 Open VSX ones,
-# Cloudflare's resolver), or to a file-drop, paste or tunnel host (6, and 0).
-_IP_URL = re.compile(rb"https?://(\d{1,3}(?:\.\d{1,3}){3})\b")
-_RESOLVERS = frozenset({"1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4", "9.9.9.9"})
-_DROP_URL = re.compile(
-    rb"(?i)https?://(?:[a-z0-9-]+\.)*("
-    rb"catbox\.moe|pastebin\.com|paste\.ee|hastebin\.com|transfer\.sh|0x0\.st|temp\.sh"
-    rb"|gofile\.io|file\.io|bashupload\.com|ngrok(?:-free)?\.(?:io|app)|webhook\.site"
-    rb"|pipedream\.net|requestbin\.net)(?![a-z0-9.-])"
-)
 _THEME_PARTS = frozenset(
     {"themes", "iconThemes", "productIconThemes", "grammars", "languages", "snippets"}
-)
-# Characters no editor draws: variation selectors, tag characters and zero-width
-# marks. GlassWorm hid its payload in thousands of them; an emoji or a joined
-# emoji sequence uses one or two at a time.
-_INVISIBLE_RUN = re.compile(
-    "[\ufe00-\ufe0f\U000e0100-\U000e01ef\U000e0000-\U000e007f\u200b-\u200d\u2060-\u2064]{16,}"
 )
 
 
@@ -98,7 +78,7 @@ def scan_vsix(members: list[tuple[str, bytes]], read: list[Finding]) -> list[Fin
             package.note("activate() is not found in the entry, so what it runs is not read", path)
     for path in package.read:
         text = files[path].decode("utf-8", "replace")
-        if match := _INVISIBLE_RUN.search(text):
+        if match := INVISIBLE_RUN.search(text):
             line = text.count("\n", 0, match.start()) + 1
             message = f"holds {len(match.group(0))} characters in a row no editor shows"
             where = {"lines": [line]}
@@ -118,24 +98,27 @@ def scan_vsix(members: list[tuple[str, bytes]], read: list[Finding]) -> list[Fin
     for path, data in sorted(files.items()):
         if not path.endswith(npm._JS_EXTENSIONS):
             continue
-        public = sorted({ip.decode() for ip in _IP_URL.findall(data) if _public(ip.decode())})
+        public = sorted({ip.decode() for ip in IP_URL.findall(data) if _public(ip.decode())})
         if public:
             message = f"names a URL at a public IP address ({', '.join(public[:3])})"
             findings.append(Finding("BKT-VSX-NET-001", message, Severity.MEDIUM, package.at(path)))
-        drops = sorted({host.decode().lower() for host in _DROP_URL.findall(data)})
+        drops = sorted({host.decode().lower() for host in DROP_URL.findall(data)})
         if drops:
             message = f"names a file-drop, paste or tunnel host ({', '.join(drops[:3])})"
             findings.append(Finding("BKT-VSX-NET-002", message, Severity.MEDIUM, package.at(path)))
     # Obfuscated code anywhere: a command or a view can run any file.
     for path, data in sorted(files.items()):
         if path.endswith(npm._JS_EXTENSIONS):
-            names = set(_OBFUSCATED_NAME.findall(data))
-            if len(names) >= _OBFUSCATED_NAMES:
+            names = set(OBFUSCATED_NAME.findall(data))
+            if len(names) >= OBFUSCATED_NAMES:
                 message = f"is obfuscated: {len(names)} names like {min(names).decode()}"
                 findings.append(
                     Finding("BKT-VSX-HIDE-002", message, Severity.MEDIUM, package.at(path))
                 )
-    return findings + package.findings()
+    # VSIX already reports invisible runs, obfuscator output, raw IPs and drop hosts
+    # under BKT-VSX-* across all JS files, so skip the npm extras and duplicates.
+    npm_dups = frozenset({"BKT-EXFIL-003", "BKT-EXFIL-004"})
+    return findings + [f for f in package.findings(check_extras=False) if f.rule_id not in npm_dups]
 
 
 def _key(text: str) -> str:
@@ -200,15 +183,6 @@ def _distance(a: str, b: str) -> int:
                 row[j] = min(row[j], rows[-2][j - 2] + 1)
         rows.append(row)
     return min(rows[-1][-1], 3)
-
-
-def _public(ip: str) -> bool:
-    """A routable address, but the public DNS resolvers code names to test a
-    connection."""
-    try:
-        return ipaddress.ip_address(ip).is_global and ip not in _RESOLVERS
-    except ValueError:
-        return False  # 999.1.1.1
 
 
 def _dependencies(manifest: dict[str, Any]) -> list[Finding]:

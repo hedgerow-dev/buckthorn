@@ -29,6 +29,7 @@ import sqlite3
 import stat
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -631,7 +632,8 @@ class Snapshot:
         if len(data) != size or hashlib.sha256(data).hexdigest() != sha256:
             raise _Changing(f"{db_path} does not match its sha256 in {META_NAME}")
         self._deadline = 0.0
-        self._db = sqlite3.connect(":memory:")
+        self._lock = threading.Lock()
+        self._db = sqlite3.connect(":memory:", check_same_thread=False)
         try:
             # Locked down before any of it is loaded. These hold across deserialize.
             self._db.execute("PRAGMA trusted_schema = OFF")
@@ -673,7 +675,8 @@ class Snapshot:
         return str(self.meta["created"])
 
     def close(self) -> None:
-        self._db.close()
+        with self._lock:
+            self._db.close()
 
     def require(self, ecosystems: set[str]) -> None:
         """SnapshotError if the snapshot has no data for one of these ecosystems."""
@@ -711,10 +714,12 @@ class Snapshot:
         if not version:
             return []
         try:
-            rows = self._query(
-                "SELECT id, affected FROM advisory WHERE ecosystem = ? AND name = ? ORDER BY id",
-                (ecosystem, normalize(ecosystem, name)),
-            ).fetchall()
+            with self._lock:
+                rows = self._query(
+                    "SELECT id, affected FROM advisory WHERE ecosystem = ? AND name = ? "
+                    "ORDER BY id",
+                    (ecosystem, normalize(ecosystem, name)),
+                ).fetchall()
         except sqlite3.Error as exc:
             raise SnapshotError(f"the OSV snapshot could not be read: {exc}") from exc
         found: dict[str, bool] = {}  # advisory id -> matched only by a range not evaluated

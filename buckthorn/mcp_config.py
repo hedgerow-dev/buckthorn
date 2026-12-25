@@ -69,13 +69,27 @@ _SOURCE_OPTIONS = frozenset(
     "--env-file".split()
 )
 # Environment variables that can change what a launcher installs or which program and
-# modules run: the search path, Python's, uv's, pip's and the dynamic loader's.
-_RISKY_ENV = re.compile(r"PATH|PYTHON.*|UV_.*|PIP_.*|PIPX_.*|LD_.*|DYLD_.*|VIRTUAL_ENV|CONDA_.*")
+# modules run: the search path, Python's, uv's, pip's, Node/npm's and the dynamic loader's.
+_RISKY_ENV = re.compile(
+    r"PATH|PYTHON.*|UV_.*|PIP_.*|PIPX_.*|LD_.*|DYLD_.*|VIRTUAL_ENV|CONDA_.*"
+    r"|NPM_CONFIG_.*|NODE_OPTIONS|NODE_PATH|NODE_EXTRA_CA_CERTS|BUN_.*|PNPM_.*|YARN_.*"
+)
 _WITH_OPTIONS = ("--with", "-w", "--with-executables-from")
 _REMOTE_TYPES = frozenset({"http", "sse", "ws", "streamable-http", "streamableHttp"})
 _SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ksh", "fish"})
 _NPM = frozenset({"npx", "bunx", "pnpx", "npm", "pnpm", "yarn", "bun"})
+_NPM_FLAG_OPTIONS = frozenset(
+    "-y --yes -q --quiet --no --no-install --prefer-offline --prefer-online"
+    " --ignore-existing".split()
+)
+_NPM_VALUE_OPTIONS = frozenset("-p --package".split())
+_NPM_BAD_OPTIONS = frozenset(
+    "--registry --userconfig --cache --prefix --workspace -w -c --call --shell".split()
+)
 _CONTAINERS = frozenset({"docker", "podman", "nerdctl"})
+_SEMVER_EXACT = re.compile(r"^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
+_SEMVER_PARTS = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$")
+_NPM_URL_OR_GIT = re.compile(r"^(?:git\+|git://|https?://|github:|gitlab:|bitbucket:|file:)", re.I)
 _PYTHON = re.compile(r"python[0-9.]*|py")
 # Anything a shell would interpret: such a script is not split into a command here.
 _SHELL_SYNTAX = re.compile(r"[;&|<>`$()\n\\*?\[\]{}~#!]")
@@ -141,6 +155,12 @@ def check(
         return _check_cached(entries, fetch, Path(tmp), progress)
 
 
+@dataclass(frozen=True)
+class _NpmSpec:
+    name: str
+    range_spec: str  # "", "latest", exact "1.2.3", or semver range like "^1.0.0"
+
+
 def _check_cached(
     entries: Entries,
     fetch: lock.Fetch,
@@ -152,8 +172,12 @@ def _check_cached(
         if progress:
             progress(key)
         requirements, findings = _server(key, entry)
-        if requirements:
-            results.extend(_install_set(key, requirements, fetch, cache))
+        npm_specs = [r for r in requirements if isinstance(r, _NpmSpec)]
+        py_reqs = [r for r in requirements if isinstance(r, Requirement)]
+        if py_reqs:
+            results.extend(_install_set(key, py_reqs, fetch, cache))
+        if npm_specs:
+            results.extend(_npm_install_set(key, npm_specs, fetch, cache))
         if findings:
             results.append(Result(key, "", findings))
     return results
@@ -249,7 +273,7 @@ def _launch(key: str, tokens: list[str], depth: int = 0) -> tuple[list[Requireme
             return [], [_gap(key, message)]
         return [], [_gap(key, "runs a local program or script, which is not checked")]
     if program in _NPM:
-        return [], [_gap(key, "npm servers are not checked yet")]
+        return _npm_launch(key, program, args)
     if program in _CONTAINERS:
         return [], [_gap(key, "runs a container; container images are not checked")]
     return [], [_gap(key, "runs a local program or script, which is not checked")]
@@ -833,13 +857,354 @@ class _Resolver:
         self.chosen = chosen
 
 
+def _npm_launch(key: str, program: str, args: list[str]) -> tuple[list[_NpmSpec], list[Finding]]:
+    """npx, bunx, pnpx, npm exec, pnpm dlx, yarn dlx."""
+    if program == "npm":
+        if args[:1] != ["exec"]:
+            return [], [_gap(key, "runs npm in a way that is not checked")]
+        args = args[1:]
+    elif program in ("pnpm", "yarn"):
+        if args[:1] != ["dlx"]:
+            return [], [_gap(key, f"runs {program} in a way that is not checked")]
+        args = args[1:]
+    elif program == "bun":
+        if args[:1] not in (["x"], ["run"]):
+            return [], [_gap(key, "runs bun in a way that is not checked")]
+        args = args[1:]
+    packages: list[str] = []
+    rest: list[str] = []
+    i = 0
+    while i < len(args) and args[i].startswith("-") and args[i] != "-":
+        opt, eq, val = args[i].partition("=")
+        if opt == "--":
+            rest = args[i + 1 :]
+            break
+        if opt in _NPM_BAD_OPTIONS:
+            return [], [_other_source(key)]
+        if opt in _NPM_VALUE_OPTIONS:
+            if not eq:
+                i += 1
+                if i >= len(args):
+                    return [], [_unknown_option(key)]
+                val = args[i]
+            packages.append(val)
+        elif opt in _NPM_FLAG_OPTIONS and not eq:
+            pass
+        else:
+            return [], [_unknown_option(key)]
+        i += 1
+    else:
+        rest = args[i:]
+    raw_specs = packages or (rest[:1] if rest else [])
+    if not raw_specs:
+        return [], [_gap(key, "names no package to run")]
+    specs: list[_NpmSpec] = []
+    findings: list[Finding] = []
+    for raw in raw_specs:
+        spec, found = _parse_npm_spec(key, raw)
+        findings.extend(found)
+        if spec is not None:
+            specs.append(spec)
+    return specs, findings
+
+
+def _parse_npm_spec(key: str, raw: str) -> tuple[_NpmSpec | None, list[Finding]]:
+    text = raw.strip()
+    if not text:
+        return None, [_gap(key, "names no package to run")]
+    if _NPM_URL_OR_GIT.match(text):
+        if "git" in text.lower() and not _GIT_COMMIT.search(text):
+            message = (
+                "installs from a git repository with no commit pinned, so any push to it "
+                "changes what runs"
+            )
+            return None, [
+                Finding("BKT-MCP-003", message, Severity.MEDIUM, key),
+                _gap(key, "installs from a git repository, which is not checked"),
+            ]
+        return None, [_gap(key, "installs a git or URL package, which is not checked")]
+    if _LOCAL_SPEC.search(text) and not text.startswith("@"):
+        return None, [_gap(key, "installs a local path or file, not an npm package")]
+    if text.startswith("@"):
+        scope_end = text.find("/")
+        if scope_end < 0:
+            return None, [_gap(key, "names a malformed npm package")]
+        at = text.find("@", scope_end + 1)
+    else:
+        at = text.find("@")
+    if at >= 0:
+        name, version = text[:at], text[at + 1 :].strip()
+    else:
+        name, version = text, ""
+    if not lock.NPM_NAME.fullmatch(name):
+        return None, [_gap(key, "names a malformed npm package")]
+    return _NpmSpec(name, version), []
+
+
+def _parse_partial_semver(text: str) -> tuple[int, int | None, int | None, str] | None:
+    """Parse full or partial semver (1, 1.2, 1.2.3, 1.2.3-alpha.1, 1.x)."""
+    cleaned = text.strip().lstrip("v=")
+    if not cleaned:
+        return None
+    if m := _SEMVER_PARTS.fullmatch(cleaned):
+        return int(m[1]), int(m[2]), int(m[3]), m[4] or ""
+    if m := re.fullmatch(r"(\d+)(?:\.(\d+|x|X|\*))?(?:\.(\d+|x|X|\*))?", cleaned):
+        major = int(m[1])
+        minor = int(m[2]) if m[2] and m[2] not in ("x", "X", "*") else None
+        patch = int(m[3]) if m[3] and m[3] not in ("x", "X", "*") else None
+        return major, minor, patch, ""
+    return None
+
+
+def _parse_semver(text: str) -> tuple[int, int, int, str] | None:
+    match = _SEMVER_PARTS.fullmatch(text.strip())
+    if not match:
+        return None
+    return int(match[1]), int(match[2]), int(match[3]), match[4] or ""
+
+
+def _semver_key(v: tuple[int, int, int, str]) -> tuple[int, int, int, int, tuple]:
+    major, minor, patch, pre = v
+    if not pre:
+        return (major, minor, patch, 1, ())
+    parts: list[tuple[int, int | str]] = [
+        (0, int(p)) if p.isdigit() else (1, p) for p in pre.split(".")
+    ]
+    return (major, minor, patch, 0, tuple(parts))
+
+
+def _semver_cmp(a: tuple[int, int, int, str], b: tuple[int, int, int, str]) -> int:
+    ka, kb = _semver_key(a), _semver_key(b)
+    return (ka > kb) - (ka < kb)
+
+
+def _match_npm_clause(ver: tuple[int, int, int, str], clause: str) -> bool:
+    clause = clause.strip()
+    if not clause or clause in ("*", "x", "X"):
+        return ver[3] == ""
+    if clause.startswith("^"):
+        p = _parse_partial_semver(clause[1:])
+        if p is None:
+            return False
+        base = (p[0], p[1] or 0, p[2] or 0, p[3])
+        if _semver_cmp(ver, base) < 0:
+            return False
+        if p[1] is None:
+            upper = (p[0] + 1, 0, 0, "0")
+        elif p[0] > 0:
+            upper = (p[0] + 1, 0, 0, "0")
+        elif p[2] is None or p[1] > 0:
+            upper = (0, p[1] + 1, 0, "0")
+        else:
+            upper = (0, 0, p[2] + 1, "0")
+        return _semver_cmp(ver, upper) < 0 and (ver[3] == "" or ver[:3] == base[:3])
+    if clause.startswith("~"):
+        p = _parse_partial_semver(clause[1:])
+        if p is None:
+            return False
+        base = (p[0], p[1] or 0, p[2] or 0, p[3])
+        if _semver_cmp(ver, base) < 0:
+            return False
+        upper = (p[0] + 1, 0, 0, "0") if p[1] is None else (p[0], p[1] + 1, 0, "0")
+        return _semver_cmp(ver, upper) < 0 and (ver[3] == "" or ver[:3] == base[:3])
+    for op in (">=", "<=", ">", "<", "="):
+        if clause.startswith(op):
+            p = _parse_partial_semver(clause[len(op) :])
+            if p is None:
+                return False
+            base = (p[0], p[1] or 0, p[2] or 0, p[3])
+            c = _semver_cmp(ver, base)
+            if op == ">=":
+                return c >= 0
+            if op == "<=":
+                if p[1] is None:
+                    return _semver_cmp(ver, (p[0] + 1, 0, 0, "0")) < 0
+                if p[2] is None:
+                    return _semver_cmp(ver, (p[0], p[1] + 1, 0, "0")) < 0
+                return c <= 0
+            if op == ">":
+                if p[1] is None:
+                    return _semver_cmp(ver, (p[0] + 1, 0, 0, "")) >= 0
+                if p[2] is None:
+                    return _semver_cmp(ver, (p[0], p[1] + 1, 0, "")) >= 0
+                return c > 0
+            if op == "<":
+                return c < 0
+            return c == 0
+    if m := re.fullmatch(r"v?(\d+)(?:\.(\d+|x|X|\*))?(?:\.(\d+|x|X|\*))?", clause):
+        if ver[3] != "":
+            return False
+        if ver[0] != int(m[1]):
+            return False
+        if m[2] and m[2] not in ("x", "X", "*") and ver[1] != int(m[2]):
+            return False
+        if m[3] and m[3] not in ("x", "X", "*") and ver[2] != int(m[3]):
+            return False
+        return True
+    base = _parse_semver(clause)
+    return base is not None and _semver_cmp(ver, base) == 0
+
+
+def _match_npm_range(version_str: str, range_spec: str) -> bool:
+    ver = _parse_semver(version_str)
+    if ver is None:
+        return False
+    spec = range_spec.strip()
+    if not spec or spec in ("*", "x", "X"):
+        return ver[3] == ""
+    for alt in spec.split("||"):
+        part = alt.strip()
+        # Expand hyphen ranges: "1.0.0 - 2.0.0" -> ">=1.0.0 <=2.0.0".
+        if " - " in part:
+            lo, _, hi = part.partition(" - ")
+            part = f">={lo.strip()} <={hi.strip()}"
+        # Collapse spaces after operators: ">= 1.0.0" -> ">=1.0.0".
+        part = re.sub(r"(>=|<=|>|<|=|\^|~)\s+", r"\1", part)
+        clauses = part.split()
+        if clauses and all(_match_npm_clause(ver, c) for c in clauses):
+            return True
+    return False
+
+
+def _npm_pick_version(packument: dict, range_spec: str) -> str | None:
+    versions = packument.get("versions")
+    if not isinstance(versions, dict):
+        return None
+    spec = range_spec.strip()
+    if spec in ("", "latest"):
+        tags = packument.get("dist-tags")
+        if isinstance(tags, dict) and isinstance(tags.get("latest"), str):
+            latest = tags["latest"]
+            if latest in versions:
+                return latest
+        spec = ""
+    if _SEMVER_EXACT.fullmatch(spec):
+        return spec if spec in versions else None
+    candidates = [
+        (v, _semver_key(parsed))
+        for v in versions
+        if isinstance(v, str)
+        and (parsed := _parse_semver(v)) is not None
+        and _match_npm_range(v, spec)
+    ]
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[1], reverse=True)
+    return candidates[0][0]
+
+
+def _npm_install_set(
+    key: str, specs: list[_NpmSpec], fetch: lock.Fetch, cache: Path
+) -> list[Result]:
+    """Resolve and scan npm MCP server packages and their dependencies."""
+    here = lock.npm_platform()
+    results: list[Result] = []
+    visited: set[tuple[str, str]] = set()
+    root_names = {s.name for s in specs}
+    queue: list[tuple[str, str, bool]] = []  # (name, range_spec, is_root)
+    for s in specs:
+        queue.append((s.name, s.range_spec, True))
+    steps = 0
+    while queue:
+        steps += 1
+        if steps > _MAX_STEPS or len(visited) >= _MAX_PACKAGES:
+            results.append(
+                Result(
+                    key,
+                    "",
+                    [
+                        Finding(
+                            "BKT-MCP-005",
+                            "the npm dependency set is too large to resolve completely",
+                            Severity.INFO,
+                            key,
+                        )
+                    ],
+                )
+            )
+            break
+        name, range_spec, is_root = queue.pop(0)
+        try:
+            packument = lock.fetch_npm_packument(name, fetch=fetch)
+        except lock.FetchError as exc:
+            rule = "BKT-MCP-001" if is_root else "BKT-MCP-005"
+            msg = f"{name} could not be checked on npm: {exc}"
+            results.append(Result(key, "", [Finding(rule, msg, Severity.INFO, key)]))
+            continue
+        version = _npm_pick_version(packument, range_spec)
+        if version is None:
+            rule = "BKT-MCP-001" if is_root else "BKT-MCP-005"
+            msg = f"no release of {name} matches {range_spec or 'latest'} on npm"
+            results.append(Result(key, "", [Finding(rule, msg, Severity.INFO, key)]))
+            continue
+        if (name, version) in visited:
+            continue
+        visited.add((name, version))
+        doc = packument.get("versions", {}).get(version)
+        if not isinstance(doc, dict):
+            continue
+        if not is_root:
+            fits = all(
+                lock.npm_allows(doc.get(field) or [], val)
+                for field, val in zip(("os", "cpu"), here, strict=True)
+            )
+            if not fits:
+                continue
+        try:
+            _, result = lock.scan_npm_release(
+                name, version, fetch=fetch, cache_dir=cache, version_doc=doc
+            )
+        except lock.FetchError as exc:
+            rule = "BKT-MCP-001" if is_root else "BKT-MCP-005"
+            msg = f"{name}@{version} could not be checked: {exc}"
+            results.append(Result(key, "", [Finding(rule, msg, Severity.INFO, key)]))
+            continue
+        result.path = f"{key}/{result.path}"
+        scanned = not any(f.rule_id in _UNREADABLE for f in result.findings)
+        exact = bool(_SEMVER_EXACT.fullmatch(range_spec.strip()))
+        if scanned and not exact:
+            if is_root or name in root_names:
+                msg = (
+                    f"{name} is not pinned to a version, so the agent runs whatever is newest "
+                    f"each time it starts; {version} was checked"
+                )
+                result.findings.append(Finding("BKT-MCP-002", msg, Severity.INFO, key))
+            else:
+                msg = (
+                    f"{name} is not pinned to a version ({range_spec or '*'}), so the agent "
+                    f"installs whatever is newest that matches each time it starts; "
+                    f"{version} was checked"
+                )
+                result.findings.append(Finding("BKT-MCP-007", msg, Severity.INFO, key))
+        for dep_field in ("dependencies", "optionalDependencies"):
+            deps = doc.get(dep_field)
+            if not isinstance(deps, dict):
+                continue
+            for dep_name, dep_range in deps.items():
+                if not isinstance(dep_name, str) or not isinstance(dep_range, str):
+                    continue
+                if _NPM_URL_OR_GIT.match(dep_range.strip()) or not lock.NPM_NAME.fullmatch(
+                    dep_name
+                ):
+                    msg = f"dependency {dep_name[:80]} is not a plain npm registry version"
+                    result.findings.append(Finding("BKT-MCP-005", msg, Severity.INFO, key))
+                else:
+                    queue.append((dep_name, dep_range, False))
+        results.append(result)
+    return results
+
+
 def _remembering(fetch: lock.Fetch) -> lock.Fetch:
-    """Reuse PyPI's JSON responses within one check. Artifact bytes stay on the
-    file cache: holding every wheel in memory as well would double the read."""
+    """Reuse PyPI and npm registry JSON metadata responses within one check.
+    Artifact bytes stay on the file cache."""
     seen: dict[tuple[str, int], bytes] = {}
 
     def wrapped(url: str, max_bytes: int) -> bytes:
-        if urllib.parse.urlparse(url).hostname != "pypi.org":
+        parsed = urllib.parse.urlparse(url)
+        host = parsed.hostname
+        if host != "pypi.org" and not (
+            host == "registry.npmjs.org" and not parsed.path.endswith(".tgz")
+        ):
             return fetch(url, max_bytes)
         key = (url, max_bytes)
         if key not in seen:

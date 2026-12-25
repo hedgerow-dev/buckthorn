@@ -11,6 +11,7 @@ import ast
 import base64
 import binascii
 import contextlib
+import ipaddress
 import math
 import re
 import sys
@@ -93,7 +94,16 @@ _CLIENTS = frozenset(
 _OPENERS = frozenset({"open", "io.open", "codecs.open"})
 # Calls on a client object that set it up or tear it down, not use it.
 _CLIENT_SETUP = frozenset(
-    {"close", "mount", "settimeout", "setsockopt", "setblocking", "bind", "add_handler"}
+    {
+        "close",
+        "mount",
+        "settimeout",
+        "setsockopt",
+        "setblocking",
+        "bind",
+        "add_handler",
+        "getsockname",
+    }
 )
 
 _PROCESS_CALLS = frozenset(
@@ -241,6 +251,22 @@ _SECRET_PATH = re.compile(
 )
 # Calls that only build or test a path. A credential path inside nothing but
 # these is a path, not a read: botocore builds ~/.aws/... at import, opens it later.
+_PATH_METHOD_BUILDERS = frozenset(
+    {
+        "expanduser",
+        "resolve",
+        "absolute",
+        "joinpath",
+        "exists",
+        "is_file",
+        "is_dir",
+        "with_name",
+        "with_suffix",
+        "as_posix",
+        "startswith",
+        "endswith",
+    }
+)
 _PATH_BUILDERS = frozenset(
     {
         "os.path.join",
@@ -265,6 +291,8 @@ _PATH_BUILDERS = frozenset(
         "re.match",
         "re.search",
         "re.fullmatch",
+        "fnmatch.fnmatch",
+        "fnmatch.fnmatchcase",
         # A collection only holds the path: SKIP = frozenset({"LaunchAgents", ...}).
         "set",
         "frozenset",
@@ -282,6 +310,8 @@ _PATH_BUILDERS = frozenset(
         ".with_name",
         ".with_suffix",
         ".as_posix",
+        ".startswith",
+        ".endswith",
     }
 )
 _PERSISTENCE_PATH = re.compile(
@@ -291,6 +321,40 @@ _PERSISTENCE_PATH = re.compile(
     r"|Start Menu\\Programs\\Startup|CurrentVersion\\Run",
     re.IGNORECASE,
 )
+# Characters no editor draws: variation selectors, tag characters and zero-width
+# marks. GlassWorm hid its payload in thousands of them; an emoji or a joined
+# emoji sequence uses one or two at a time.
+INVISIBLE_RUN = re.compile(
+    "[\ufe00-\ufe0f\U000e0100-\U000e01ef\U000e0000-\U000e007f\u200b-\u200d\u2060-\u2064]{16,}"
+)
+# javascript-obfuscator renames every identifier to _0x and a hex number; no
+# minifier does. Ten distinct ones is far past chance.
+OBFUSCATED_NAME = re.compile(rb"\b_0x[0-9a-f]{4,6}\b")
+OBFUSCATED_NAMES = 10
+# Where a payload is fetched from or data sent: a URL to a public IP address,
+# or to a file-drop, paste or tunnel host.
+IP_URL = re.compile(rb"https?://(\d{1,3}(?:\.\d{1,3}){3})\b")
+IP_URL_STR = re.compile(r"https?://(\d{1,3}(?:\.\d{1,3}){3})\b")
+_RESOLVERS = frozenset({"1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4", "9.9.9.9"})
+_DROP_HOSTS = (
+    r"catbox\.moe|pastebin\.com|paste\.ee|hastebin\.com|transfer\.sh|0x0\.st|temp\.sh"
+    r"|gofile\.io|file\.io|bashupload\.com|ngrok(?:-free)?\.(?:io|app)|webhook\.site"
+    r"|pipedream\.net|requestbin\.net"
+)
+DROP_URL = re.compile(
+    rb"(?i)https?://(?:[a-z0-9-]+\.)*(" + _DROP_HOSTS.encode() + rb")(?![a-z0-9.-])"
+)
+DROP_URL_STR = re.compile(rf"(?i)https?://(?:[a-z0-9-]+\.)*({_DROP_HOSTS})(?![a-z0-9.-])")
+
+
+def is_public_ip(ip: str) -> bool:
+    """A routable IPv4 address, excluding public DNS resolvers used for health checks."""
+    try:
+        return ipaddress.ip_address(ip).is_global and ip not in _RESOLVERS
+    except ValueError:
+        return False
+
+
 # A live messenger channel in a string constant: whoever holds it can post to it,
 # so shipping one is a ready exfiltration route. Counted anywhere in a file, since
 # the code that sends to it often runs only when the user calls a function. The
@@ -484,8 +548,8 @@ def _channels(tree: ast.AST) -> list[Hit]:
 
 
 def channels_in(value: str) -> list[tuple[str, str]]:
-    """(kind, detail) for each messenger channel in one string, read whole and,
-    when it is all base64, decoded too. The detail never holds the value."""
+    """(kind, detail) for each exfiltration channel or suspicious host in one
+    string, read whole and, when it is all base64, decoded too. Never holds a secret."""
     texts = [(value, "")]
     packed = "".join(value.split())
     if _BASE64.fullmatch(packed):
@@ -493,12 +557,23 @@ def channels_in(value: str) -> list[tuple[str, str]]:
         with contextlib.suppress(binascii.Error):
             decoded = base64.b64decode(data + "=" * (-len(data) % 4)).decode("latin-1")
             texts.append((decoded, " (base64)"))
-    return [
+    found: list[tuple[str, str]] = [
         (kind, detail + how)
         for kind, (pattern, detail) in _CHANNELS.items()
         for text, how in texts
         if pattern.search(text)
     ]
+    for text, how in texts:
+        public = sorted({ip for ip in IP_URL_STR.findall(text) if is_public_ip(ip)})
+        if public:
+            found.append(
+                ("public_ip", f"names a URL at a public IP address ({', '.join(public[:3])}){how}")
+            )
+        drops = sorted({host.lower() for host in DROP_URL_STR.findall(text)})
+        if drops:
+            detail = f"names a file-drop, paste or tunnel host ({', '.join(drops[:3])}){how}"
+            found.append(("drop_host", detail))
+    return found
 
 
 @contextlib.contextmanager
@@ -1630,8 +1705,18 @@ class _Visitor(ast.NodeVisitor):
             for arg in node.args:
                 if self.resolve(arg) == "os.environ":
                     self.hit("environ", node, "passes all of os.environ")
-        # A method on something unresolved, Path(p).expanduser(), is kept by method name.
+        # A method on something unresolved (Path(p).expanduser()), or on a local
+        # non-module variable (p.endswith('.ssh')), is kept by method name.
+        # Imported modules (import exfil; exfil.exists(...)) keep their full name.
         if name is None and isinstance(node.func, ast.Attribute):
+            self.calls.append(f".{node.func.attr}")
+        elif (
+            isinstance(node.func, ast.Attribute)
+            and node.func.attr in _PATH_METHOD_BUILDERS
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id not in self.aliases
+            and node.func.value.id not in self.imported
+        ):
             self.calls.append(f".{node.func.attr}")
         else:
             self.calls.append(name)
@@ -1743,6 +1828,12 @@ class _Visitor(ast.NodeVisitor):
         for name, value in pairs:
             here[name] = here.get(name, 0) + (self._here_levels(value) == 1)
         self.here = {name for name, n in here.items() if n == bindings.get(name)}
+        self.imported = {
+            (alias.asname or alias.name).split(".")[0]
+            for node in ast.walk(tree)
+            if isinstance(node, (ast.Import, ast.ImportFrom))
+            for alias in node.names
+        }
         # Names bound exactly once, so a path held in one can be followed.
         self.single = {name: value for name, value in pairs if bindings.get(name) == 1}
         paths: dict[str, list[str | None]] = {}

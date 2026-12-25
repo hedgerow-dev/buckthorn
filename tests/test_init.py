@@ -316,8 +316,11 @@ def test_paths_that_read_as_options_or_hide_spaces_are_skipped(tmp_path):
 def test_action_passes_the_lockfile_last_after_double_dash():
     text = (Path(__file__).parent.parent / "action.yml").read_text()
     assert 'args=(check --format sarif --output "$OUTPUT")' in text
+    assert 'args=(diff --format sarif --output "$OUTPUT")' in text
     assert re.search(r'args\+=\(-- "\$LOCKFILE"\)\n\s*buckthorn "\$\{args\[@\]\}"', text)
-    assert text.count('"$LOCKFILE"') == 1  # nowhere else in args
+    assert 'buckthorn "${args[@]}" -- "$BASE_LOCKFILE" "$LOCKFILE"' in text
+    assert text.count('"$LOCKFILE"') == 2  # once per branch, both after --
+    assert text.count('"$BASE_LOCKFILE" "$LOCKFILE"') == 1  # only after -- in diff branch
 
 
 def test_check_reads_a_dash_path_after_double_dash(tmp_path):

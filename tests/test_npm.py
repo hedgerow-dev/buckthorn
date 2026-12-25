@@ -681,6 +681,7 @@ def test_every_npm_rule_is_documented():
         "BKT-NPM-SCRIPT-001",
         "BKT-NPM-BIN-001",
         "BKT-NPM-META-001",
+        "BKT-NPM-META-002",
         "BKT-NPM-INSTALL-001",
         "BKT-NPM-INSTALL-002",
         "BKT-NPM-INSTALL-003",
@@ -697,6 +698,8 @@ def test_every_npm_rule_is_documented():
         "BKT-NPM-IMPORT-008",
         "BKT-NPM-HIDE-001",
         "BKT-NPM-HIDE-002",
+        "BKT-NPM-HIDE-003",
+        "BKT-NPM-HIDE-004",
     }
     assert ids <= set(re.findall(pattern, (root / "docs" / "rules.md").read_text()))
 
@@ -1115,6 +1118,8 @@ def test_hidden_code_is_high(make_npm, source):
         # is plain global eval, as compilers write it.
         "function i(A){try{return(0,eval)(A)}catch(A){}}\n",
         "var exists = globalThis[src_Symbol.for('jest-native-exists-file')];\n",  # jest-snapshot
+        # Webpack emits eval('require') as a bundler shim.
+        "const r = eval('require');\n",
     ],
 )
 def test_ordinary_code_is_not_hidden(make_npm, source):
@@ -1123,11 +1128,92 @@ def test_ordinary_code_is_not_hidden(make_npm, source):
     assert "BKT-NPM-HIDE-001" not in [rule for rule, _, _ in _code(findings)]
 
 
+def test_escaped_eval_require_is_still_hidden(make_npm):
+    findings = scan_artifact(make_npm(files={"package/index.js": "eval('\\x72equire');\n"}))
+    assert ("BKT-NPM-HIDE-001", "high", "package/index.js") in _code(findings)
+
+
+def test_credential_deny_list_in_array_or_set_is_not_flagged(make_npm):
+    source = (
+        "const BLOCKED = new Set(['.ssh', '.aws', '.npmrc']);\n"
+        "function denied(p) { return ['.git-credentials'].includes(p) || BLOCKED.has(p); }\n"
+        "denied('a');\n"
+    )
+    findings = scan_artifact(make_npm(files={"package/index.js": source}))
+    assert "BKT-NPM-IMPORT-004" not in [rule for rule, _, _ in _code(findings)]
+
+
+def test_credential_path_inside_array_arg_to_call_is_flagged(make_npm):
+    source = "require('child_process').execFileSync('cat', ['/home/u/.ssh/id_rsa']);\n"
+    findings = scan_artifact(make_npm(files={"package/index.js": source}))
+    assert ("BKT-NPM-IMPORT-004", "high", "package/index.js") in _code(findings)
+
+
+def test_non_load_event_listener_is_not_run_at_load(make_npm):
+    source = (
+        f"button.addEventListener('click', () => {{ {EXEC} }});\n"
+        f"window.addEventListener('message', () => {{ {EXEC} }});\n"
+    )
+    findings = scan_artifact(make_npm(files={"package/index.js": source}))
+    assert "BKT-NPM-IMPORT-002" not in [rule for rule, _, _ in _code(findings)]
+
+
+def test_npm_trailing_check_skips_reopen_for_clean_tarball(make_npm, monkeypatch):
+    from buckthorn import scan
+
+    called = []
+    monkeypatch.setattr(scan, "_npm_reads_on", lambda p: called.append(p) or False)
+    path = make_npm(files={"package/index.js": "export const x = 1;\n"})
+    assert scan_artifact(path) == []
+    assert called == []
+
+
 def test_comma_eval_at_load_is_exec_like_eval(make_npm):
     findings = scan_artifact(make_npm(files={"package/index.js": "(0, eval)(s);\n"}))
     rules = [rule for rule, _, _ in _code(findings)]
     assert "BKT-NPM-IMPORT-003" in rules
     assert "BKT-NPM-HIDE-001" not in rules
+
+
+def test_npm_invisible_run_is_high(make_npm):
+    hidden = "\u200b" * 20
+    findings = scan_artifact(make_npm(files={"package/index.js": f"const x = 1; // {hidden}\n"}))
+    assert ("BKT-NPM-HIDE-003", "high", "package/index.js") in _code(findings)
+
+
+def test_npm_obfuscated_code_anywhere_is_medium(make_npm):
+    names = " ".join(f"const _0x{i:04x} = {i};" for i in range(12))
+    files = {"package/index.js": "", "package/lib/other.js": names}
+    findings = scan_artifact(make_npm(files=files))
+    assert ("BKT-NPM-HIDE-004", "medium", "package/lib/other.js") in _code(findings)
+
+
+def test_npm_public_ip_and_drop_host_are_flagged(make_npm):
+    src = "function f() { fetch('http://54.85.145.93/p'); fetch('https://catbox.moe/x'); }\n"
+    rules = {rule for rule, _, _ in _code(scan_artifact(make_npm(files={"package/index.js": src})))}
+    assert {"BKT-EXFIL-003", "BKT-EXFIL-004"} <= rules
+
+
+def test_npm_code_findings_carry_line_hashes_for_diff(make_npm):
+    from buckthorn.findings import new_findings
+
+    old = scan_artifact(
+        make_npm(
+            _with(version="1.0.0"),
+            name="pkg-1.0.0.tgz",
+            files={"package/index.js": "require('child_process').exec('echo a');\n"},
+        )
+    )
+    new = scan_artifact(
+        make_npm(
+            _with(version="1.0.1"),
+            name="pkg-1.0.1.tgz",
+            files={"package/index.js": "require('child_process').exec('echo b');\n"},
+        )
+    )
+    added = new_findings(old, new, "1.0.0", "1.0.1")
+    assert [f.rule_id for f in added] == ["BKT-NPM-IMPORT-002"]
+    assert added[0].metadata["line_hashes"]
 
 
 @pytest.mark.parametrize(

@@ -97,7 +97,7 @@ _FILE_LOADERS = frozenset(
         "imp.load_source",
     }
 )
-_ANYWHERE = frozenset({"hidden", "encoded", "discord", "telegram"})
+_ANYWHERE = frozenset({"hidden", "encoded", "discord", "telegram", "public_ip", "drop_host"})
 
 Read = Callable[[str], bytes]  # a repo file by its path; raises _Gap
 Function = ast.FunctionDef | ast.AsyncFunctionDef
