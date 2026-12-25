@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "buckthorn"
-version = "0.6.1"
+version = "0.6.2"
 description = "Check Python, npm and NuGet packages for malicious install, start-up and import code before you install."
 readme = "README.md"
 requires-python = ">=3.11"

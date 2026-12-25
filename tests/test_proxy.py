@@ -159,6 +159,8 @@ def mock_upstream():
                         f'data-upload-time="{new_ts}">2.0.0</a>'
                     ).encode()
                     send(200, html_doc, "text/html; charset=utf-8")
+            elif self.path == "/files/cleanpkg-1.0.0-py3-none-any.whl.metadata":
+                send(200, b"Metadata-Version: 2.1\nName: cleanpkg\nVersion: 1.0.0\n", "text/plain")
             elif self.path == "/files/cleanpkg-1.0.0-py3-none-any.whl":
                 send(200, clean_whl)
             elif self.path == "/files/evilpkg-1.0.0-py3-none-any.whl":
@@ -428,6 +430,26 @@ def test_osv_blocks_before_download_and_cli_env_run(tmp_path, mock_upstream, cap
         "sys.exit(0)"
     )
     assert cli.main(["proxy", "run", "--no-osv", "--", sys.executable, "-c", check_code]) == 0
+
+
+def test_pep658_metadata_is_served_not_scanned_as_an_artifact(tmp_path, mock_upstream):
+    server, _state, url = _start_proxy(tmp_path, mock_upstream)
+    try:
+        wheel_u = urllib.parse.quote(
+            f"{mock_upstream['base']}/files/cleanpkg-1.0.0-py3-none-any.whl", safe=""
+        )
+        code, body, hdrs = _fetch(
+            f"{url}/pypi-files/cleanpkg-1.0.0-py3-none-any.whl.metadata?u={wheel_u}"
+        )
+        assert code == 200
+        assert b"Name: cleanpkg" in body
+        assert hdrs["x-hedgerow-scan"] == "metadata"
+        # Off-allowlist hosts are still refused for metadata requests.
+        evil_u = urllib.parse.quote("https://evil.example/x.whl", safe="")
+        code, _, _ = _fetch(f"{url}/pypi-files/x-1.0-py3-none-any.whl.metadata?u={evil_u}")
+        assert code == 403
+    finally:
+        _stop_proxy(server)
 
 
 def test_healthz_does_not_deadlock_when_hayward_lazy_loaded():
