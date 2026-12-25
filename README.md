@@ -12,7 +12,7 @@ Nothing is installed, imported or run. The Python checks are the measured ones. 
 Needs Python 3.11 or newer. pipx puts the `buckthorn` command on your `PATH`.
 
 ```bash
-pipx install buckthorn==0.5.0
+pipx install buckthorn==0.6.0
 
 # Check a package without installing it
 buckthorn guard demo-lib==1.0             # PyPI
@@ -27,7 +27,7 @@ buckthorn check package-lock.json         # or npm-shrinkwrap.json, uv.lock, poe
 ## Stop a bad npm or pip install
 
 You can run one-off commands without installing, with
-`uvx buckthorn@0.5.0 …`.
+`uvx buckthorn@0.6.0 …`.
 
 In a Claude Code project, turn the hook on:
 
@@ -81,7 +81,7 @@ To check a lockfile before CI installs anything:
 
 ```yaml
 - uses: actions/checkout@v4
-- uses: hedgerow-dev/buckthorn@v0.5.0
+- uses: hedgerow-dev/buckthorn@v0.6.0
   with:
     lockfile: package-lock.json   # or uv.lock, poetry.lock, npm-shrinkwrap.json
 ```
