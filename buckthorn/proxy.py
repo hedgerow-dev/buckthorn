@@ -451,11 +451,13 @@ class ProxyState:
         return self._hayward
 
     def health_snapshot(self) -> dict[str, Any]:
+        hayward_ok = self.get_hayward() is not None
+        cache_count = self.cache.count()
         with self._lock:
             return {
                 "status": "ok",
-                "cache_clean_entries": self.cache.count(),
-                "hayward_available": self.get_hayward() is not None,
+                "cache_clean_entries": cache_count,
+                "hayward_available": hayward_ok,
                 **self.stats,
             }
 

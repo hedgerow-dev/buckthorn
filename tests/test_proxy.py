@@ -428,3 +428,18 @@ def test_osv_blocks_before_download_and_cli_env_run(tmp_path, mock_upstream, cap
         "sys.exit(0)"
     )
     assert cli.main(["proxy", "run", "--no-osv", "--", sys.executable, "-c", check_code]) == 0
+
+
+def test_healthz_does_not_deadlock_when_hayward_lazy_loaded():
+    server, _state, url = proxy.start_server(proxy.ProxyConfig(enable_hayward=True), port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with urllib.request.urlopen(f"{url}/healthz", timeout=2) as resp:
+            assert resp.status == 200
+            data = json.loads(resp.read().decode("utf-8"))
+        assert data["status"] == "ok"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
