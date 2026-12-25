@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `buckthorn init` pins the Action and pre-commit hook to v0.6.3.
+
 ## 0.6.3 - 2026-12-25
 
 - Added a bounded 200-event loopback ring buffer on `ProxyState` and `GET /events?since=<seq>` (returning `X-Hedgerow-Proxy: active`) so local tools such as `Hedgerow.app` and `hedgerow run` can inspect clean and blocked events without URL, query-string, or temp-path leaks.

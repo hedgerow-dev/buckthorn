@@ -18,8 +18,8 @@ from buckthorn import lock
 
 # The release the generated files pin. Every `uses:` is a full commit SHA: a tag
 # can be moved, and this is a security check.
-RELEASE = "v0.6.2"
-RELEASE_SHA = "664c70229a83154d77ccc4ac07432588e47db119"
+RELEASE = "v0.6.3"
+RELEASE_SHA = "72b9d27cfa1f49f1093e42b83cf2e39cda0f4ec2"
 CHECKOUT = "actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0"
 UPLOAD_SARIF = (
     "github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5"

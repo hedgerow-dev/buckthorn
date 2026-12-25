@@ -25,8 +25,8 @@ def _snapshot(root: Path) -> dict[str, bytes]:
 
 
 def test_release_pins_are_full_shas():
-    assert init.RELEASE == "v0.6.2"
-    assert init.RELEASE_SHA == "664c70229a83154d77ccc4ac07432588e47db119"
+    assert init.RELEASE == "v0.6.3"
+    assert init.RELEASE_SHA == "72b9d27cfa1f49f1093e42b83cf2e39cda0f4ec2"
     assert re.fullmatch(r"[0-9a-f]{40}", init.RELEASE_SHA)
     for pin in (init.CHECKOUT, init.UPLOAD_SARIF):
         assert re.fullmatch(r"[\w./-]+@[0-9a-f]{40} # v[\d.]+", pin), pin
@@ -104,7 +104,7 @@ def test_workflow_content(tmp_path):
     assert len(uses) == 3
     for ref, comment in uses:
         assert re.search(r"@[0-9a-f]{40}$", ref) and comment, ref
-    assert f"hedgerow-dev/buckthorn@{init.RELEASE_SHA} # v0.6.2" in text
+    assert f"hedgerow-dev/buckthorn@{init.RELEASE_SHA} # v0.6.3" in text
     assert "actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0" in text
     for trigger in ("pull_request:", "push:", "schedule:", "- cron:"):
         assert trigger in text
@@ -194,7 +194,7 @@ def test_precommit_entry_added(tmp_path):
         "  hooks:\n"
         "  - id: other\n"
         "- repo: https://github.com/hedgerow-dev/buckthorn\n"
-        f"  rev: {init.RELEASE_SHA}  # frozen: v0.6.2\n"
+        f"  rev: {init.RELEASE_SHA}  # frozen: v0.6.3\n"
         "  hooks:\n"
         "    - id: buckthorn-check\n"
         "\n"
@@ -218,7 +218,7 @@ def test_precommit_rev_updated_in_place(tmp_path):
     root = _repo(tmp_path, {"uv.lock": "", ".pre-commit-config.yaml": config})
     assert main(["init", str(root)]) == 0
     assert (root / ".pre-commit-config.yaml").read_text() == config.replace(
-        "rev: v0.2.0", f"rev: {init.RELEASE_SHA}  # frozen: v0.6.2"
+        "rev: v0.2.0", f"rev: {init.RELEASE_SHA}  # frozen: v0.6.3"
     )
 
 
