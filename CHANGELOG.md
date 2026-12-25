@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `buckthorn init` pins the Action and pre-commit hook to v0.6.1.
+
 ## 0.6.1 - 2026-12-25
 
 - `buckthorn init` pins the Action and pre-commit hook to v0.6.0, includes `yarn.lock` and `pnpm-lock.yaml`, and turns on `min-age: "7d"`.
