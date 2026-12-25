@@ -18,8 +18,8 @@ from buckthorn import lock
 
 # The release the generated files pin. Every `uses:` is a full commit SHA: a tag
 # can be moved, and this is a security check.
-RELEASE = "v0.5.0"
-RELEASE_SHA = "f9c9dd453abf8e782cb78c3a1366d2e53ce88900"
+RELEASE = "v0.6.0"
+RELEASE_SHA = "81445d6c82b30c3293c4207a66a8cec385443651"
 CHECKOUT = "actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0"
 UPLOAD_SARIF = (
     "github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5"
@@ -36,14 +36,12 @@ HOLD = """          # Hold back releases under 7 days old: most malware is repor
 """
 PRECOMMIT = Path(".pre-commit-config.yaml")
 
-# What the released Action reads. NuGet, Yarn and pnpm lockfiles are reported
-# as skipped until RELEASE supports them.
-_SUPPORTED = ("uv.lock", "poetry.lock", "package-lock.json", "npm-shrinkwrap.json")
+# What the released Action reads. NuGet lockfiles are reported as skipped
+# until RELEASE supports them.
+_SUPPORTED = ("uv.lock", "poetry.lock", *lock.NPM_LOCKFILES)
 _REQUIREMENTS = re.compile(r"requirements[^/]*\.txt")
 _UNSUPPORTED = (
     *lock.NUGET_LOCKFILES,
-    "yarn.lock",
-    "pnpm-lock.yaml",
     "bun.lock",
     "bun.lockb",
     "Pipfile.lock",

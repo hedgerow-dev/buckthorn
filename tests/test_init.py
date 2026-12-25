@@ -25,8 +25,8 @@ def _snapshot(root: Path) -> dict[str, bytes]:
 
 
 def test_release_pins_are_full_shas():
-    assert init.RELEASE == "v0.5.0"
-    assert init.RELEASE_SHA == "f9c9dd453abf8e782cb78c3a1366d2e53ce88900"
+    assert init.RELEASE == "v0.6.0"
+    assert init.RELEASE_SHA == "81445d6c82b30c3293c4207a66a8cec385443651"
     assert re.fullmatch(r"[0-9a-f]{40}", init.RELEASE_SHA)
     for pin in (init.CHECKOUT, init.UPLOAD_SARIF):
         assert re.fullmatch(r"[\w./-]+@[0-9a-f]{40} # v[\d.]+", pin), pin
@@ -50,6 +50,7 @@ def test_finds_supported_lockfiles_and_skips_vendored_and_unsupported(tmp_path):
             "src/App/packages.config": "",
             "yarn.lock": "",
             "pnpm-lock.yaml": "",
+            "bun.lock": "",
             "tests/fixtures/requirements.txt": "",
             "c++/uv.lock": "",  # + is a glob operator in a paths filter
             "notes.txt": "",
@@ -57,21 +58,22 @@ def test_finds_supported_lockfiles_and_skips_vendored_and_unsupported(tmp_path):
     )
     found, skipped = init.find_lockfiles(root)
     assert found == [
+        "pnpm-lock.yaml",
         "requirements-dev.txt",
         "uv.lock",
+        "yarn.lock",
         "api/poetry.lock",
         "web/npm-shrinkwrap.json",
         "web/package-lock.json",
     ]
     assert sorted(rel for rel, _ in skipped) == [
+        "bun.lock",
         "c++/uv.lock",
-        "pnpm-lock.yaml",
         "src/App/packages.config",
         "src/App/packages.lock.json",
-        "yarn.lock",
     ]
     assert "unusual characters" in dict(skipped)["c++/uv.lock"]
-    assert "not read by the released Action" in dict(skipped)["yarn.lock"]
+    assert "not read by the released Action" in dict(skipped)["bun.lock"]
 
 
 def test_nuget_lockfiles_never_reach_the_workflow(tmp_path, capsys):
@@ -83,7 +85,7 @@ def test_nuget_lockfiles_never_reach_the_workflow(tmp_path, capsys):
 
 
 def test_no_supported_lockfile_writes_nothing_and_exits_2(tmp_path, capsys):
-    root = _repo(tmp_path, {"yarn.lock": "", ".pre-commit-config.yaml": "repos:\n"})
+    root = _repo(tmp_path, {"bun.lock": "", ".pre-commit-config.yaml": "repos:\n"})
     before = _snapshot(root)
     assert main(["init", str(root)]) == 2
     assert _snapshot(root) == before
@@ -102,7 +104,7 @@ def test_workflow_content(tmp_path):
     assert len(uses) == 3
     for ref, comment in uses:
         assert re.search(r"@[0-9a-f]{40}$", ref) and comment, ref
-    assert f"hedgerow-dev/buckthorn@{init.RELEASE_SHA} # v0.5.0" in text
+    assert f"hedgerow-dev/buckthorn@{init.RELEASE_SHA} # v0.6.0" in text
     assert "actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0" in text
     for trigger in ("pull_request:", "push:", "schedule:", "- cron:"):
         assert trigger in text
@@ -118,7 +120,7 @@ def test_workflow_content(tmp_path):
     assert "run:" not in text
     assert "allow-not-verified" not in text
     assert '          cache: "true"\n' in text
-    assert "min-age" not in text  # v0.5.0's Action has no min-age input
+    assert '          min-age: "7d"\n' in text
 
 
 def test_push_branch_defaults_to_origin_head(tmp_path):
@@ -192,7 +194,7 @@ def test_precommit_entry_added(tmp_path):
         "  hooks:\n"
         "  - id: other\n"
         "- repo: https://github.com/hedgerow-dev/buckthorn\n"
-        f"  rev: {init.RELEASE_SHA}  # frozen: v0.5.0\n"
+        f"  rev: {init.RELEASE_SHA}  # frozen: v0.6.0\n"
         "  hooks:\n"
         "    - id: buckthorn-check\n"
         "\n"
@@ -216,7 +218,7 @@ def test_precommit_rev_updated_in_place(tmp_path):
     root = _repo(tmp_path, {"uv.lock": "", ".pre-commit-config.yaml": config})
     assert main(["init", str(root)]) == 0
     assert (root / ".pre-commit-config.yaml").read_text() == config.replace(
-        "rev: v0.2.0", f"rev: {init.RELEASE_SHA}  # frozen: v0.5.0"
+        "rev: v0.2.0", f"rev: {init.RELEASE_SHA}  # frozen: v0.6.0"
     )
 
 
