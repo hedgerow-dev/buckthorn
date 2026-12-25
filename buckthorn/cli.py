@@ -38,6 +38,10 @@ class InputError(Exception):
 
 
 def main(argv: list[str] | None = None) -> int:
+    if argv is None:
+        argv = sys.argv[1:]
+    if argv[:1] == ["proxy"]:
+        return _proxy_command(argv[1:])
     # A name the console cannot encode (cp1252 on Windows) is escaped, not a crash.
     for stream in (sys.stdout, sys.stderr):
         if isinstance(stream, io.TextIOWrapper):
@@ -257,6 +261,10 @@ def main(argv: list[str] | None = None) -> int:
             help=f"where the snapshot is (default: ${osv.DIR_ENV}, else your user cache "
             f"folder). guard and check read ${osv.DIR_ENV}, so set that to move it for good",
         )
+    sub.add_parser(
+        "proxy",
+        help="run a zero-telemetry localhost proxy for PyPI, npm and Hugging Face Hub",
+    )
     args = parser.parse_args(argv)
     if args.command == "guard":
         return _guard(args)
@@ -502,6 +510,113 @@ def _osv(args: argparse.Namespace) -> int:
     for ecosystem, info in sorted(meta["ecosystems"].items()):
         print(_printable(osv.describe(ecosystem, info)))
     return 0
+
+
+def _proxy_command(argv: list[str]) -> int:
+    from buckthorn import proxy as proxy_mod
+
+    subcmd = argv[0] if argv and argv[0] in ("env", "run") else "serve"
+    rest = argv[1:] if subcmd in ("env", "run") else argv
+    if subcmd == "env":
+        parser = argparse.ArgumentParser(
+            prog="buckthorn proxy env",
+            description="Print shell exports for an already-running buckthorn proxy.",
+        )
+        parser.add_argument("--url", default="http://127.0.0.1:8787")
+        args = parser.parse_args(rest)
+        print(proxy_mod.format_env_exports(args.url), end="")
+        return 0
+
+    if "--" in rest:
+        split = rest.index("--")
+        flag_args, cmd = rest[:split], rest[split + 1 :]
+    else:
+        flag_args, cmd = rest, []
+
+    prog = "buckthorn proxy run" if subcmd == "run" else "buckthorn proxy"
+    parser = argparse.ArgumentParser(
+        prog=prog,
+        description="Local zero-telemetry proxy for PyPI, npm and Hugging Face Hub.",
+    )
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=0 if subcmd == "run" else 8787)
+    parser.add_argument("--allow-non-loopback", action="store_true")
+    parser.add_argument("--max-bytes", default="50M")
+    parser.add_argument("--cache-dir", type=Path, default=None)
+    parser.add_argument("--cache-max-bytes", default="512M")
+    _add_min_age_argument(parser)
+    _add_osv_arguments(parser)
+    parser.add_argument("--allowlist", type=Path, default=None)
+    hayward_group = parser.add_mutually_exclusive_group()
+    hayward_group.add_argument(
+        "--hayward",
+        dest="hayward",
+        action="store_true",
+        default=None,
+        help="require Hayward for Hugging Face model files",
+    )
+    hayward_group.add_argument(
+        "--no-hayward",
+        dest="hayward",
+        action="store_false",
+        help="skip loading Hayward (HF model files will fail closed)",
+    )
+    args = parser.parse_args(flag_args)
+    if subcmd == "run" and not cmd:
+        print("buckthorn proxy run: missing command after --", file=sys.stderr)
+        return 2
+    try:
+        max_bytes = proxy_mod.parse_byte_size(args.max_bytes)
+        cache_max_bytes = proxy_mod.parse_byte_size(args.cache_max_bytes)
+        min_age_s = int(_min_age(args.min_age)[0])
+        allow, ack = _load_allowlist_file(args.allowlist) if args.allowlist else ([], [])
+    except (ValueError, InputError) as exc:
+        print(_printable(f"buckthorn proxy: {exc}"), file=sys.stderr)
+        return 2
+
+    enable_hayward = args.hayward is not False
+    if args.hayward is True:
+        try:
+            import hayward  # noqa: F401
+        except ImportError:
+            print("buckthorn proxy: --hayward requires hayward to be installed", file=sys.stderr)
+            return 2
+
+    try:
+        with _osv_state(args.osv) as state:
+            snap = state.snapshot if state.status == "ok" else None
+            config = proxy_mod.ProxyConfig(
+                max_bytes=max_bytes,
+                cache_dir=args.cache_dir,
+                cache_max_bytes=cache_max_bytes,
+                min_age_seconds=min_age_s,
+                enable_hayward=enable_hayward,
+                osv_snapshot=snap,
+                allow_entries=allow,
+                ack_entries=ack,
+            )
+            if subcmd == "run":
+                return proxy_mod.run_wrapped_command(
+                    cmd, config, host=args.host, allow_non_loopback=args.allow_non_loopback
+                )
+            server, _state, base_url = proxy_mod.start_server(
+                config,
+                host=args.host,
+                port=args.port,
+                allow_non_loopback=args.allow_non_loopback,
+            )
+            print(f"buckthorn proxy listening on {base_url}", file=sys.stderr)
+            print(proxy_mod.format_env_exports(base_url), end="", file=sys.stderr, flush=True)
+            try:
+                server.serve_forever()
+            except KeyboardInterrupt:
+                return 0
+            finally:
+                server.server_close()
+            return 0
+    except (ValueError, osv.SnapshotError) as exc:
+        print(_printable(f"buckthorn proxy: {exc}"), file=sys.stderr)
+        return 2
 
 
 def json_report(results: list[Result], osv_state: osv.State | None = None) -> dict:

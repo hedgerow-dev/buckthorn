@@ -124,6 +124,16 @@ def is_model_folder(path: Path) -> bool:
     return any((path / name).is_file() for name in names + ("processor_config.json",))
 
 
+def scan_code_bytes(name: str, data: bytes) -> Result:
+    """Scan a single Hugging Face remote-code Python file from memory."""
+    sha = hashlib.sha256(data).hexdigest()
+    if len(data) > MAX_FILE_BYTES:
+        message = f"over {MAX_FILE_BYTES} bytes, not parsed"
+        return Result(name, sha, [Finding(GAP, message, Severity.INFO, name)], ecosystem="hf")
+    findings = _check_code({name: data}, set())
+    return Result(name, sha, findings, ecosystem="hf")
+
+
 def scan_folder(path: Path) -> Result:
     """The remote code of a model repo on disk. Nothing is fetched."""
     findings, files, entries, others = _read_repo(*_folder_reader(path), "", [0, 0])

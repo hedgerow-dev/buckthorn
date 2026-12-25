@@ -108,9 +108,14 @@ def new_findings(
 
 def line_hashes(lines_of_text: list[str], line_numbers: list[int], version: str = "") -> list[str]:
     """Short sha256 hashes of source lines so diff detects changed calls without leaking text."""
-    code = [
-        lines_of_text[n - 1].strip() if 0 < n <= len(lines_of_text) else "" for n in line_numbers
-    ]
-    if "." in version:
-        code = [c.replace(version, "") for c in code]
-    return [hashlib.sha256(c.encode("utf-8", "replace")).hexdigest()[:16] for c in code]
+    has_version = "." in version
+    cache: dict[int, str] = {}
+    out: list[str] = []
+    for n in line_numbers:
+        if n not in cache:
+            code = lines_of_text[n - 1].strip() if 0 < n <= len(lines_of_text) else ""
+            if has_version:
+                code = code.replace(version, "")
+            cache[n] = hashlib.sha256(code.encode("utf-8", "replace")).hexdigest()[:16]
+        out.append(cache[n])
+    return out

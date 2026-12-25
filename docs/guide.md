@@ -979,6 +979,28 @@ A stdio MCP server with five read-only tools, all returning the same JSON as
 
 </details>
 
+## Local proxy (PyPI, npm and Hugging Face Hub)
+
+`buckthorn proxy` runs a zero-telemetry localhost proxy that checks downloads
+before they touch disk and returns HTTP `403` on flagged or unverified files.
+No local root CA is needed: it routes tools through standard registry env vars.
+
+```bash
+buckthorn proxy run --min-age 7d -- uv pip install requests
+buckthorn proxy --port 8787 --cache-dir ~/.cache/buckthorn-proxy
+eval "$(buckthorn proxy env --url http://127.0.0.1:8787)"
+```
+
+It sets `PIP_INDEX_URL`, `UV_DEFAULT_INDEX`, `npm_config_registry`,
+`HF_ENDPOINT`, and `HF_HUB_DISABLE_XET=1`. When Hayward is installed, Hugging
+Face model files are scanned via `ModelFileScanner.scan_bytes()`; oversized
+`.safetensors` weights validate their header before streaming while pickle and
+PyTorch formats stay fail-closed.
+
+Known limits: local tool caches (`uv`, `pip`, `npm`, `HF_HOME`) bypass the
+proxy for already-cached artifacts, and direct git or URL dependencies bypass
+index-URL rewriting (pair with `buckthorn check` and `buckthorn env`).
+
 Every rule is listed in
 [docs/rules.md](https://github.com/hedgerow-dev/buckthorn/blob/main/docs/rules.md),
 and the design is in
