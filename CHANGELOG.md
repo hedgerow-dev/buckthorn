@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Local zero-telemetry proxy: `buckthorn proxy`, `buckthorn proxy run -- <cmd>`,
+  and `buckthorn proxy env` intercept PyPI (HTML and PEP 691 JSON), npm
+  packuments and tarballs, and Hugging Face Hub (`HF_ENDPOINT`, with
+  `HF_HUB_DISABLE_XET=1`). Blocks flagged, unverified, and OSV `MAL-*`
+  artifacts with HTTP 403 before bytes hit disk, validates SafeTensors headers
+  for oversized weights via Hayward `scan_bytes()`, and caches only clean
+  verdicts in a bounded SHA-256 LRU disk cache.
+- Public `buckthorn.hf.scan_code_bytes(name, data)` helper for in-memory
+  Hugging Face remote-code scanning (used by both `proxy` and `hayward run`).
 - `check` reads `yarn.lock` (v1; Yarn Berry fails closed) and `pnpm-lock.yaml`
   (v6/v9, stdlib parser, off-platform `os`/`cpu` skipped unless `--all-files`).
 - `check` fetches lockfile artifacts in parallel (up to 8 workers) over
