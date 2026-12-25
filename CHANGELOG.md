@@ -1,7 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.6.2 - 2026-12-25
 
+- `buckthorn proxy` serves PEP 658 `<wheel>.metadata` requests. `uv` and recent `pip` ask for them before the wheel, and the proxy blocked them as unreadable artifacts, so `hedgerow run -- uv pip install ...` failed against real PyPI. The wheel itself is still scanned when it is fetched.
+- The proxy no longer prints a traceback when a client such as npm hangs up mid-response.
 - `buckthorn init` pins the Action and pre-commit hook to v0.6.1.
 
 ## 0.6.1 - 2026-12-25

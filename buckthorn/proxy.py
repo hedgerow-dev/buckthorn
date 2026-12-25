@@ -46,6 +46,7 @@ DEFAULT_NPM_UPSTREAM = "https://registry.npmjs.org"
 DEFAULT_HF_UPSTREAM = "https://huggingface.co"
 DEFAULT_MAX_BYTES = 50 * 1024 * 1024  # 50 MB
 DEFAULT_CACHE_MAX_BYTES = 512 * 1024 * 1024  # 512 MB
+_MAX_METADATA_BYTES = 4 * 1024 * 1024  # PEP 658 .metadata files are small text
 DEFAULT_TIMEOUT_S = 30.0
 _SAFETENSORS_MAX_HEADER = 100_000_000
 _STREAM_CHUNK = 64 * 1024
@@ -923,8 +924,12 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
                     head_only=head_only,
                 )
                 return
+            # PEP 658: uv and pip ask for <wheel>.metadata next to the wheel. It is plain
+            # text, not an artifact: the wheel itself is still scanned when it is fetched.
+            is_metadata = ecosystem == "pypi" and filename.endswith(".whl.metadata")
+            osv_name = filename[: -len(".metadata")] if is_metadata else filename
             osv_hits = (
-                _check_osv_for_pypi(state, filename, target_url)
+                _check_osv_for_pypi(state, osv_name, target_url)
                 if ecosystem == "pypi"
                 else _check_osv_for_npm(state, target_url, filename)
             )
@@ -935,6 +940,10 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
                     f"{_format_bkt_findings(osv_hits)}",
                     head_only=head_only,
                 )
+                return
+
+            if is_metadata:
+                self._serve_pypi_metadata(filename, target_url, origin, hosts, suffixes, head_only)
                 return
 
             url_key = _immutable_cache_key(ecosystem, target_url)
@@ -1030,6 +1039,64 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
                     ecosystem, sha, filename, data, url_key=url_key, content_type=ctype
                 )
             self._send_bytes(200, data, ctype, {"X-Hedgerow-Scan": "clean"}, head_only=head_only)
+
+        def _serve_pypi_metadata(
+            self,
+            filename: str,
+            wheel_url: str,
+            origin: tuple[str, str, int] | None,
+            hosts: frozenset[str],
+            suffixes: tuple[str, ...],
+            head_only: bool,
+        ) -> None:
+            parts = urllib.parse.urlsplit(wheel_url)
+            meta_url = urllib.parse.urlunsplit(
+                (parts.scheme, parts.netloc, parts.path + ".metadata", parts.query, "")
+            )
+            try:
+                resp, _final, _ = _open_with_redirects(
+                    meta_url,
+                    self._forward_headers(force_identity=True),
+                    origin,
+                    hosts,
+                    suffixes,
+                    state.config.timeout_s,
+                )
+                with resp:
+                    data = _read_capped(resp, min(state.config.max_bytes, _MAX_METADATA_BYTES))
+            except DisallowedUpstreamError as exc:
+                state.inc("blocked_disallowed_url")
+                self._send_block(f"Buckthorn proxy blocked {filename}: {exc}", head_only=head_only)
+                return
+            except ArtifactTooLargeError as exc:
+                state.inc("blocked_size_cap")
+                self._send_block(
+                    f"Buckthorn proxy blocked {filename} (not_verified): {exc}",
+                    head_only=head_only,
+                )
+                return
+            except urllib.error.HTTPError as exc:
+                err_body = exc.read(4096) if not head_only else b""
+                exc.close()
+                self._send_bytes(
+                    exc.code, err_body, "text/plain; charset=utf-8", head_only=head_only
+                )
+                return
+            except (urllib.error.URLError, OSError, ValueError) as exc:
+                state.inc("blocked_upstream_error")
+                self._send_block(
+                    f"Buckthorn proxy upstream error for {filename}: {exc}",
+                    status=502,
+                    head_only=head_only,
+                )
+                return
+            self._send_bytes(
+                200,
+                data,
+                "text/plain; charset=utf-8",
+                {"X-Hedgerow-Scan": "metadata"},
+                head_only=head_only,
+            )
 
         def _handle_hf(self, rest: str, query: str, head_only: bool) -> None:
             upstream = state.config.hf_upstream.rstrip("/") + (
@@ -1269,6 +1336,17 @@ def _hw_verdict(findings: list[Any]) -> str:
     return "clean"
 
 
+class _QuietServer(ThreadingHTTPServer):
+    """A client that hangs up mid-response (npm does) is not an error worth a traceback."""
+
+    daemon_threads = True
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        if isinstance(sys.exc_info()[1], (BrokenPipeError, ConnectionResetError)):
+            return
+        super().handle_error(request, client_address)
+
+
 def start_server(
     config: ProxyConfig,
     host: str = "127.0.0.1",
@@ -1281,7 +1359,7 @@ def start_server(
             f"refusing to bind non-loopback host {host!r} without --allow-non-loopback"
         )
     state = ProxyState(config)
-    server = ThreadingHTTPServer((host, port), _make_handler(state))
+    server = _QuietServer((host, port), _make_handler(state))
     bound_host, bound_port = server.server_address[:2]
     url = f"http://{bound_host}:{bound_port}"
     return server, state, url
