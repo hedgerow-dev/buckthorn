@@ -782,7 +782,7 @@ def test_tampered_cache_entry_with_a_failed_fetch_is_not_verified(tmp_path, pypi
 
 
 def test_parallel_lock_check_preserves_order_and_runs_concurrently(tmp_path, pypi, wheel_bytes):
-    import time
+    import threading
 
     names = [f"pkg{i}" for i in range(8)]
     lines = []
@@ -798,15 +798,31 @@ def test_parallel_lock_check_preserves_order_and_runs_concurrently(tmp_path, pyp
     path = tmp_path / "uv.lock"
     path.write_text("version = 1\n" + "\n".join(lines))
 
-    def slow_fetch(url, max_bytes):
-        time.sleep(0.05)
-        return pypi(url, max_bytes)
+    guard = threading.Lock()
+    in_flight = 0
+    max_in_flight = 0
+    barrier = threading.Barrier(2, timeout=5.0)
+    tripped = False
 
-    start = time.monotonic()
-    results = lock.check(path, fetch=slow_fetch)
-    elapsed = time.monotonic() - start
+    def concurrent_fetch(url, max_bytes):
+        nonlocal in_flight, max_in_flight, tripped
+        with guard:
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+            wait_here = not tripped
+            if in_flight >= 2:
+                tripped = True
+        try:
+            if wait_here:
+                barrier.wait()
+            return pypi(url, max_bytes)
+        finally:
+            with guard:
+                in_flight -= 1
+
+    results = lock.check(path, fetch=concurrent_fetch)
     assert [r.path for r in results] == [f"{n}-1.0-py3-none-any.whl" for n in names]
-    assert elapsed < 0.35
+    assert max_in_flight >= 2
 
 
 def test_keepalive_refuses_off_allowlist_redirect(monkeypatch):

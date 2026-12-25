@@ -13,7 +13,7 @@ Nothing is installed, imported or run.
 
 ![License MIT](https://img.shields.io/badge/license-MIT-013D5A?style=flat-square&labelColor=013D5A)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-013D5A?style=flat-square&labelColor=013D5A)
-![Status 0.5.0](https://img.shields.io/badge/status-0.5.0-708C69?style=flat-square&labelColor=013D5A)
+![Status 0.6.0](https://img.shields.io/badge/status-0.6.0-708C69?style=flat-square&labelColor=013D5A)
 ![Code it runs: none](https://img.shields.io/badge/code_it_runs-none-F4A25B?style=flat-square&labelColor=013D5A)
 
 </div>
@@ -117,8 +117,10 @@ error (exit 2).
 
 ## Set it up with `buckthorn init`
 
-In 0.5.0, `init` pins the Action and the pre-commit hook to the v0.4.0
-commit SHA and turns on `cache: "true"`.
+In 0.6.0, `init` pins the Action and the pre-commit hook to the v0.5.0
+commit SHA and turns on `cache: "true"`. A follow-up after the 0.6.0 tag
+moves those pins to v0.6.0, adds `yarn.lock` and `pnpm-lock.yaml`, and turns
+on `min-age: "7d"`.
 
 One command turns on the checks below for every lockfile in a repo:
 
@@ -167,7 +169,7 @@ permissions:
 
 steps:
   - uses: actions/checkout@v4
-  - uses: hedgerow-dev/buckthorn@v0.5.0
+  - uses: hedgerow-dev/buckthorn@v0.6.0
     with:
       lockfile: uv.lock
   - uses: github/codeql-action/upload-sarif@v3
@@ -215,7 +217,7 @@ the same behaviour shows up again for review.
 ```yaml
 repos:
   - repo: https://github.com/hedgerow-dev/buckthorn
-    rev: v0.5.0
+    rev: v0.6.0
     hooks:
       - id: buckthorn-check
 ```
@@ -721,8 +723,8 @@ folder, where the Action's `check` finds it. Pin both lines to the same
 version (PyPI has no `v`; the Action tag does):
 
 ```yaml
-- run: pipx run --spec buckthorn==0.5.0 buckthorn osv refresh
-- uses: hedgerow-dev/buckthorn@v0.5.0
+- run: pipx run --spec buckthorn==0.6.0 buckthorn osv refresh
+- uses: hedgerow-dev/buckthorn@v0.6.0
   with:
     lockfile: uv.lock
 ```

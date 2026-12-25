@@ -1,6 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.6.0 - 2026-12-25
+
+**Behaviour changes that can fail an existing CI run:** new Python and npm
+rules (`BKT-HIDE-005`, `BKT-NPM-HIDE-003`, `BKT-NPM-HIDE-004`,
+`BKT-NPM-META-002`, `BKT-EXFIL-003`, `BKT-EXFIL-004`) can flag packages that
+passed before.
 
 - Local zero-telemetry proxy: `buckthorn proxy`, `buckthorn proxy run -- <cmd>`,
   and `buckthorn proxy env` intercept PyPI (HTML and PEP 691 JSON), npm
