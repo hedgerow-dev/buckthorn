@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import http.client
 import io
 import json
 import struct
@@ -211,6 +212,13 @@ def mock_upstream():
                 send(200, big_st)
             elif req_path == "/hf/org/repo/resolve/main/big.pkl":
                 send(200, big_pkl)
+            elif req_path == "/hf/readme.html":
+                send(
+                    200,
+                    b"<html><script>alert(1)</script></html>",
+                    "text/html; charset=utf-8",
+                    {"Content-Disposition": "inline"},
+                )
             else:
                 send(404, b"not found", "text/plain")
 
@@ -728,3 +736,158 @@ def test_events_malformed_queries_head_post_and_unknown_route(tmp_path, mock_ups
         assert code == 404
     finally:
         _stop_proxy(server)
+
+
+def _raw_get(
+    url: str, path: str, headers: dict[str, str] | None = None
+) -> tuple[int, bytes, list[tuple[str, str]]]:
+    parsed = urllib.parse.urlsplit(url)
+    conn = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=10)
+    try:
+        hdrs = dict(headers or {})
+        has_host = any(k.lower() == "host" for k in hdrs)
+        conn.putrequest("GET", path, skip_host=has_host)
+        for k, v in hdrs.items():
+            conn.putheader(k, v)
+        conn.endheaders()
+        resp = conn.getresponse()
+        body = resp.read()
+        return resp.status, body, [(k.lower(), v) for k, v in resp.getheaders()]
+    finally:
+        conn.close()
+
+
+def test_dns_rebinding_csrf_security_headers_and_hf_html(tmp_path, mock_upstream):
+    class FakeHayward:
+        def scan_bytes(self, filename, data, *, total_size=None):
+            return []
+
+    server, _state, url = _start_proxy(
+        tmp_path,
+        mock_upstream,
+        max_bytes=64 * 1024,
+        hayward_scanner=FakeHayward(),
+    )
+    port = server.server_address[1]
+    try:
+        bad_header_sets = [
+            {"Host": f"evil.com:{port}"},
+            {"Host": "127.0.0.1:9999"},
+            {"Origin": "https://evil.com"},
+            {"Sec-Fetch-Site": "cross-site"},
+        ]
+        for path in ("/events", "/healthz", "/pypi/"):
+            for hdrs in bad_header_sets:
+                code, _body, resp_hdrs = _raw_get(url, path, hdrs)
+                assert code == 403, f"expected 403 for {path} with {hdrs}, got {code}"
+                hdr_map = dict(resp_hdrs)
+                assert hdr_map["x-content-type-options"] == "nosniff"
+                assert hdr_map["content-security-policy"] == "default-src 'none'; sandbox"
+
+        # Rewritten PyPI links use the bound server address even when Host: localhost:<port>.
+        code, body, _ = _raw_get(
+            url,
+            "/pypi/cleanpkg/",
+            {"Host": f"localhost:{port}", "Accept": "application/vnd.pypi.simple.v1+json"},
+        )
+        assert code == 200
+        doc = json.loads(body)
+        assert doc["files"][0]["url"].startswith(f"http://127.0.0.1:{port}/pypi-files/")
+
+        # Security headers present on /healthz, /events, /hf code, and streaming SafeTensors.
+        for path in (
+            "/healthz",
+            "/events",
+            "/hf/org/repo/resolve/main/clean.py",
+            "/hf/org/repo/resolve/main/big.safetensors",
+        ):
+            code, _body, resp_hdrs = _raw_get(url, path)
+            assert code == 200, f"expected 200 for {path}, got {code}"
+            nosniff_vals = [v for k, v in resp_hdrs if k == "x-content-type-options"]
+            csp_vals = [v for k, v in resp_hdrs if k == "content-security-policy"]
+            assert nosniff_vals == ["nosniff"]
+            assert csp_vals == ["default-src 'none'; sandbox"]
+
+        # Unscanned /hf/readme.html is forced to application/octet-stream attachment.
+        code, body, resp_hdrs = _raw_get(url, "/hf/readme.html")
+        assert code == 200
+        assert b"<script>alert(1)</script>" in body
+        ctypes = [v for k, v in resp_hdrs if k == "content-type"]
+        disps = [v for k, v in resp_hdrs if k == "content-disposition"]
+        assert ctypes == ["application/octet-stream"]
+        assert disps == ["attachment"]
+        assert dict(resp_hdrs)["x-content-type-options"] == "nosniff"
+        assert dict(resp_hdrs)["content-security-policy"] == "default-src 'none'; sandbox"
+    finally:
+        _stop_proxy(server)
+
+
+def test_concurrency_cap_returns_503_while_status_stays_200(tmp_path):
+    in_flight = threading.Event()
+    release = threading.Event()
+
+    class SlowHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):  # noqa: A002
+            return
+
+        def do_GET(self):
+            if self.path == "/hf/slow.txt":
+                in_flight.set()
+                release.wait(timeout=5.0)
+            body = b"ok"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    upstream = ThreadingHTTPServer(("127.0.0.1", 0), SlowHandler)
+    up_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+    up_thread.start()
+    up_base = f"http://127.0.0.1:{upstream.server_address[1]}"
+
+    cfg = proxy.ProxyConfig(
+        pypi_upstream=f"{up_base}/simple",
+        npm_upstream=f"{up_base}/npm",
+        hf_upstream=f"{up_base}/hf",
+        cache_dir=tmp_path / "cache",
+        max_concurrency=1,
+    )
+    server, _state, url = proxy.start_server(cfg, host="127.0.0.1", port=0)
+    srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    srv_thread.start()
+
+    first_result: list[int] = []
+
+    def run_slow():
+        code, _, _ = _fetch(f"{url}/hf/slow.txt")
+        first_result.append(code)
+
+    t = threading.Thread(target=run_slow)
+    try:
+        t.start()
+        assert in_flight.wait(timeout=5.0)
+
+        code_503, body_503, _ = _fetch(f"{url}/hf/other.txt")
+        assert code_503 == 503
+        assert b"too many concurrent requests" in body_503
+
+        code_h, _, _ = _fetch(f"{url}/healthz")
+        code_e, _, _ = _fetch(f"{url}/events")
+        assert code_h == 200
+        assert code_e == 200
+
+        release.set()
+        t.join(timeout=5.0)
+        assert first_result == [200]
+
+        code_after, _, _ = _fetch(f"{url}/hf/other.txt")
+        assert code_after == 200
+    finally:
+        release.set()
+        t.join(timeout=5.0)
+        _stop_proxy(server)
+        srv_thread.join(timeout=2.0)
+        upstream.shutdown()
+        upstream.server_close()
+        up_thread.join(timeout=2.0)

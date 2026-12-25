@@ -122,6 +122,13 @@ _HOP_BY_HOP = frozenset(
         "content-length",
     }
 )
+_FORCED_RESPONSE_HEADERS = frozenset(
+    {
+        "x-hedgerow-proxy",
+        "x-content-type-options",
+        "content-security-policy",
+    }
+)
 _HF_PASSTHROUGH_HEADERS = (
     "x-repo-commit",
     "x-linked-size",
@@ -447,6 +454,7 @@ class ProxyConfig:
     cache_max_bytes: int = DEFAULT_CACHE_MAX_BYTES
     min_age_seconds: int = 0
     timeout_s: float = DEFAULT_TIMEOUT_S
+    max_concurrency: int = 16
     enable_hayward: bool = True
     hayward_scanner: Any | None = None
     osv_snapshot: osv.Snapshot | None = None
@@ -457,6 +465,8 @@ class ProxyConfig:
 class ProxyState:
     def __init__(self, config: ProxyConfig) -> None:
         self.config = config
+        self.allow_non_loopback: bool = False
+        self._scan_sem = threading.BoundedSemaphore(max(1, config.max_concurrency))
         self.pypi_origin = _origin_tuple(config.pypi_upstream)
         self.npm_origin = _origin_tuple(config.npm_upstream)
         self.hf_origin = _origin_tuple(config.hf_upstream)
@@ -791,16 +801,48 @@ def _read_capped(resp: Any, max_bytes: int) -> bytes:
 def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
     class ProxyHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        timeout = 15.0
 
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
 
+        def _validate_browser_and_host(self) -> str | None:
+            for origin in self.headers.get_all("Origin") or ():
+                if origin.strip():
+                    return "Origin header not allowed"
+            for fetch_site in self.headers.get_all("Sec-Fetch-Site") or ():
+                if fetch_site.strip().lower() not in ("", "none"):
+                    return "cross-site browser request not allowed"
+            host_vals = self.headers.get_all("Host") or []
+            if len(host_vals) > 1:
+                return "multiple Host headers not allowed"
+            if host_vals:
+                try:
+                    parsed = urllib.parse.urlsplit(f"http://{host_vals[0].strip()}")
+                    port = parsed.port
+                except ValueError:
+                    return "invalid Host header"
+                if (
+                    not parsed.hostname
+                    or parsed.username
+                    or parsed.password
+                    or parsed.path
+                    or parsed.query
+                    or parsed.fragment
+                ):
+                    return "invalid Host header"
+                if not state.allow_non_loopback:
+                    bound_port = self.server.server_address[1]
+                    if parsed.hostname.lower() not in _LOOPBACK_HOSTS or port not in (
+                        None,
+                        bound_port,
+                    ):
+                        return "non-loopback or mismatched Host header not allowed"
+            return None
+
         def _base_url(self) -> str:
-            host = self.headers.get("Host")
-            if host:
-                return f"http://{host}"
             addr, port = self.server.server_address[:2]
-            return f"http://{addr}:{port}"
+            return f"http://[{addr}]:{port}" if ":" in str(addr) else f"http://{addr}:{port}"
 
         def _send_bytes(
             self,
@@ -814,9 +856,12 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("X-Hedgerow-Proxy", "active")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Security-Policy", "default-src 'none'; sandbox")
             if extra_headers:
                 for k, v in extra_headers.items():
-                    if k.lower() not in _HOP_BY_HOP and k.lower() != "x-hedgerow-proxy":
+                    low = k.lower()
+                    if low not in _HOP_BY_HOP and low not in _FORCED_RESPONSE_HEADERS:
                         self.send_header(k, v)
             self.send_header("Connection", "close")
             self.end_headers()
@@ -856,6 +901,12 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
             self._dispatch(head_only=False)
 
         def _dispatch(self, head_only: bool) -> None:
+            err = self._validate_browser_and_host()
+            if err is not None:
+                self._send_block(
+                    f"Buckthorn proxy blocked request: {err}", status=403, head_only=head_only
+                )
+                return
             parsed = urllib.parse.urlsplit(self.path)
             path = parsed.path
             if path == "/healthz":
@@ -872,26 +923,36 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
                 body = json.dumps(state.events_since(since)).encode("utf-8")
                 self._send_bytes(200, body, "application/json", head_only=head_only)
                 return
-            if path.startswith("/pypi-files/"):
-                self._handle_artifact_file(
-                    "pypi", path[len("/pypi-files/") :], parsed.query, head_only
+            if not state._scan_sem.acquire(blocking=False):
+                self._send_block(
+                    "Buckthorn proxy busy: too many concurrent requests",
+                    status=503,
+                    head_only=head_only,
                 )
                 return
-            if path.startswith("/pypi/") or path == "/pypi":
-                self._handle_pypi_index(path[len("/pypi") :], parsed.query, head_only)
-                return
-            if path.startswith("/npm-files/"):
-                self._handle_artifact_file(
-                    "npm", path[len("/npm-files/") :], parsed.query, head_only
-                )
-                return
-            if path.startswith("/npm/") or path == "/npm":
-                self._handle_npm(path[len("/npm") :], parsed.query, head_only)
-                return
-            if path.startswith("/hf/") or path == "/hf":
-                self._handle_hf(path[len("/hf") :], parsed.query, head_only)
-                return
-            self._send_block("Buckthorn proxy: unknown route", status=404, head_only=head_only)
+            try:
+                if path.startswith("/pypi-files/"):
+                    self._handle_artifact_file(
+                        "pypi", path[len("/pypi-files/") :], parsed.query, head_only
+                    )
+                    return
+                if path.startswith("/pypi/") or path == "/pypi":
+                    self._handle_pypi_index(path[len("/pypi") :], parsed.query, head_only)
+                    return
+                if path.startswith("/npm-files/"):
+                    self._handle_artifact_file(
+                        "npm", path[len("/npm-files/") :], parsed.query, head_only
+                    )
+                    return
+                if path.startswith("/npm/") or path == "/npm":
+                    self._handle_npm(path[len("/npm") :], parsed.query, head_only)
+                    return
+                if path.startswith("/hf/") or path == "/hf":
+                    self._handle_hf(path[len("/hf") :], parsed.query, head_only)
+                    return
+                self._send_block("Buckthorn proxy: unknown route", status=404, head_only=head_only)
+            finally:
+                state._scan_sem.release()
 
         def _handle_pypi_index(self, rest: str, query: str, head_only: bool) -> None:
             upstream = state.config.pypi_upstream.rstrip("/") + (
@@ -1398,8 +1459,11 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
                     self.send_header("Content-Length", str(declared_len))
                     self.send_header("X-Hedgerow-Proxy", "active")
                     self.send_header("X-Hedgerow-Scan", "stream-clean")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.send_header("Content-Security-Policy", "default-src 'none'; sandbox")
                     for k, v in out_headers.items():
-                        if k.lower() not in _HOP_BY_HOP and k.lower() != "x-hedgerow-proxy":
+                        low = k.lower()
+                        if low not in _HOP_BY_HOP and low not in _FORCED_RESPONSE_HEADERS:
                             self.send_header(k, v)
                     self.send_header("Connection", "close")
                     self.end_headers()
@@ -1424,7 +1488,19 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
                     return
 
             if not (is_code or is_model):
-                self._send_bytes(200, data, ctype, out_headers, head_only=head_only)
+                passthrough_headers = {
+                    k: v
+                    for k, v in out_headers.items()
+                    if k.lower() not in ("content-type", "content-disposition")
+                }
+                passthrough_headers["Content-Disposition"] = "attachment"
+                self._send_bytes(
+                    200,
+                    data,
+                    "application/octet-stream",
+                    passthrough_headers,
+                    head_only=head_only,
+                )
                 return
 
             sha = hashlib.sha256(data).hexdigest()
@@ -1566,6 +1642,7 @@ def start_server(
             f"refusing to bind non-loopback host {host!r} without --allow-non-loopback"
         )
     state = ProxyState(config)
+    state.allow_non_loopback = allow_non_loopback
     server = _QuietServer((host, port), _make_handler(state))
     bound_host, bound_port = server.server_address[:2]
     url = f"http://{bound_host}:{bound_port}"
