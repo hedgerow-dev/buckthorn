@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `buckthorn init` pins the Action and pre-commit hook to v0.6.4.
+
 ## 0.6.4 - 2026-12-25
 
 - Added optional `ProxyConfig.auth_nonce` to require and return a matching `X-Hedgerow-Nonce` header (verified with `hmac.compare_digest`, rejecting missing, wrong, duplicate, or non-ASCII headers with HTTP 403) on `/healthz` and `/events`. Registry routes are unchanged, and the default empty nonce preserves standalone behavior.
