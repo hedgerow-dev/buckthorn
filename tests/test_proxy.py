@@ -631,3 +631,100 @@ def test_clean_member_and_serialize_rules_scrub_paths_and_urls():
     assert "[path]" in rules[0]["message"]
     assert rules[1]["member"] == ".pth"
     assert len(rules[1]["message"]) == 240
+
+
+def test_events_ring_buffer_eviction():
+    state = proxy.ProxyState(proxy.ProxyConfig())
+    for i in range(1, 251):
+        state.record_event("pypi", f"pkg-{i}.whl", "clean", sha256=f"{i:064x}")
+
+    all_events = state.events_since(0)
+    assert all_events["latest_seq"] == 250
+    assert len(all_events["events"]) == 200
+    assert [e["seq"] for e in all_events["events"]] == list(range(51, 251))
+
+    tail = state.events_since(245)
+    assert tail["latest_seq"] == 250
+    assert len(tail["events"]) == 5
+    assert [e["seq"] for e in tail["events"]] == [246, 247, 248, 249, 250]
+
+
+def test_events_concurrency_stress(tmp_path, mock_upstream):
+    server, state, url = _start_proxy(tmp_path, mock_upstream)
+    errors: list[BaseException] = []
+    seen_seqs: list[list[int]] = []
+    seen_lock = threading.Lock()
+    stop_readers = threading.Event()
+
+    def writer(writer_id: int) -> None:
+        try:
+            for i in range(60):
+                state.record_event("pypi", f"w{writer_id}-{i}.whl", "clean")
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    def reader() -> None:
+        try:
+            while not stop_readers.is_set():
+                code, body, hdrs = _fetch(f"{url}/events?since=0")
+                assert code == 200
+                assert hdrs["x-hedgerow-proxy"] == "active"
+                payload = json.loads(body.decode("utf-8"))
+                seqs = [e["seq"] for e in payload["events"]]
+                assert seqs == sorted(seqs)
+                assert len(seqs) == len(set(seqs))
+                with seen_lock:
+                    seen_seqs.append(seqs)
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    try:
+        readers = [threading.Thread(target=reader) for _ in range(4)]
+        writers = [threading.Thread(target=writer, args=(i,)) for i in range(4)]
+        for t in readers + writers:
+            t.start()
+        for t in writers:
+            t.join(timeout=10.0)
+        stop_readers.set()
+        for t in readers:
+            t.join(timeout=10.0)
+        assert not errors
+        assert seen_seqs
+        final = state.events_since(0)
+        assert final["latest_seq"] == 240
+        assert len(final["events"]) == 200
+    finally:
+        _stop_proxy(server)
+
+
+def test_events_malformed_queries_head_post_and_unknown_route(tmp_path, mock_upstream):
+    server, state, url = _start_proxy(tmp_path, mock_upstream)
+    state.record_event("pypi", "one.whl", "clean")
+    try:
+        for query in ("since=abc", "since=-99999999999999999999", "since=999999"):
+            code, body, hdrs = _fetch(f"{url}/events?{query}")
+            assert code == 200
+            assert hdrs["x-hedgerow-proxy"] == "active"
+            payload = json.loads(body.decode("utf-8"))
+            assert payload["latest_seq"] == 1
+            if query == "since=999999":
+                assert payload["events"] == []
+            else:
+                assert [e["seq"] for e in payload["events"]] == [1]
+
+        head_req = urllib.request.Request(f"{url}/events", method="HEAD")
+        with urllib.request.urlopen(head_req, timeout=5) as resp:
+            assert resp.status == 200
+            assert resp.headers.get("X-Hedgerow-Proxy") == "active"
+            assert resp.read() == b""
+
+        post_req = urllib.request.Request(f"{url}/events", data=b"{}", method="POST")
+        with pytest.raises(urllib.error.HTTPError) as post_exc:
+            urllib.request.urlopen(post_req, timeout=5)
+        assert post_exc.value.code == 501
+        post_exc.value.close()
+
+        code, _, _ = _fetch(f"{url}/does-not-exist")
+        assert code == 404
+    finally:
+        _stop_proxy(server)
