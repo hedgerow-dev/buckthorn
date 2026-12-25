@@ -1,8 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.6.1 - 2026-12-25
 
 - `buckthorn init` pins the Action and pre-commit hook to v0.6.0, includes `yarn.lock` and `pnpm-lock.yaml`, and turns on `min-age: "7d"`.
+- Fixed a lock deadlock in `buckthorn proxy` `/healthz` when lazily loading Hayward.
+- Renamed proxy response header and error prefix from `X-Hedgerow-Protect` and `Hedgerow Protect` to `X-Hedgerow-Proxy` and `Buckthorn proxy`.
 
 ## 0.6.0 - 2026-12-25
 

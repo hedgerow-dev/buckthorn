@@ -437,6 +437,7 @@ def test_healthz_does_not_deadlock_when_hayward_lazy_loaded():
     try:
         with urllib.request.urlopen(f"{url}/healthz", timeout=2) as resp:
             assert resp.status == 200
+            assert resp.headers.get("X-Hedgerow-Proxy") == "active"
             data = json.loads(resp.read().decode("utf-8"))
         assert data["status"] == "ok"
     finally:
