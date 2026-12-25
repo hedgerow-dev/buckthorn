@@ -709,7 +709,7 @@ def _read_capped(resp: Any, max_bytes: int) -> bytes:
 
 
 def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
-    class ProtectProxyHandler(BaseHTTPRequestHandler):
+    class ProxyHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
@@ -733,10 +733,10 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
-            self.send_header("X-Hedgerow-Protect", "active")
+            self.send_header("X-Hedgerow-Proxy", "active")
             if extra_headers:
                 for k, v in extra_headers.items():
-                    if k.lower() not in _HOP_BY_HOP and k.lower() != "x-hedgerow-protect":
+                    if k.lower() not in _HOP_BY_HOP and k.lower() != "x-hedgerow-proxy":
                         self.send_header(k, v)
             self.send_header("Connection", "close")
             self.end_headers()
@@ -801,7 +801,7 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
             if path.startswith("/hf/") or path == "/hf":
                 self._handle_hf(path[len("/hf") :], parsed.query, head_only)
                 return
-            self._send_block("Hedgerow Protect: unknown route", status=404, head_only=head_only)
+            self._send_block("Buckthorn proxy: unknown route", status=404, head_only=head_only)
 
         def _handle_pypi_index(self, rest: str, query: str, head_only: bool) -> None:
             upstream = state.config.pypi_upstream.rstrip("/") + (
@@ -824,7 +824,7 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
                     ctype = resp.headers.get("Content-Type", "text/html; charset=utf-8")
             except DisallowedUpstreamError as exc:
                 state.inc("blocked_disallowed_url")
-                self._send_block(f"Hedgerow Protect blocked PyPI index: {exc}", head_only=head_only)
+                self._send_block(f"Buckthorn proxy blocked PyPI index: {exc}", head_only=head_only)
                 return
             except urllib.error.HTTPError as exc:
                 err_body = exc.read(4096) if not head_only else b""
@@ -836,7 +836,7 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
             except (urllib.error.URLError, OSError, ValueError, ArtifactTooLargeError) as exc:
                 state.inc("blocked_upstream_error")
                 self._send_block(
-                    f"Hedgerow Protect upstream error: {exc}", status=502, head_only=head_only
+                    f"Buckthorn proxy upstream error: {exc}", status=502, head_only=head_only
                 )
                 return
             proxy_base = self._base_url()
@@ -874,9 +874,7 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
                     ctype = resp.headers.get("Content-Type", "application/json")
             except DisallowedUpstreamError as exc:
                 state.inc("blocked_disallowed_url")
-                self._send_block(
-                    f"Hedgerow Protect blocked npm request: {exc}", head_only=head_only
-                )
+                self._send_block(f"Buckthorn proxy blocked npm request: {exc}", head_only=head_only)
                 return
             except urllib.error.HTTPError as exc:
                 err_body = exc.read(4096) if not head_only else b""
@@ -888,7 +886,7 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
             except (urllib.error.URLError, OSError, ValueError, ArtifactTooLargeError) as exc:
                 state.inc("blocked_upstream_error")
                 self._send_block(
-                    f"Hedgerow Protect upstream error: {exc}", status=502, head_only=head_only
+                    f"Buckthorn proxy upstream error: {exc}", status=502, head_only=head_only
                 )
                 return
             if "json" in ctype:
@@ -905,7 +903,7 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
             if not targets:
                 state.inc("blocked_disallowed_url")
                 self._send_block(
-                    "Hedgerow Protect blocked request: missing target URL", head_only=head_only
+                    "Buckthorn proxy blocked request: missing target URL", head_only=head_only
                 )
                 return
             target_url = targets[0]
@@ -921,7 +919,7 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
             if not _host_allowed(target_url, origin, hosts, suffixes):
                 state.inc("blocked_disallowed_url")
                 self._send_block(
-                    f"Hedgerow Protect blocked {filename}: upstream URL not allowed",
+                    f"Buckthorn proxy blocked {filename}: upstream URL not allowed",
                     head_only=head_only,
                 )
                 return
@@ -933,7 +931,7 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
             if osv_hits:
                 state.inc("blocked_osv")
                 self._send_block(
-                    f"Hedgerow Protect blocked {filename} (known malware, OSV):\n"
+                    f"Buckthorn proxy blocked {filename} (known malware, OSV):\n"
                     f"{_format_bkt_findings(osv_hits)}",
                     head_only=head_only,
                 )
@@ -965,12 +963,12 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
                     ctype = resp.headers.get("Content-Type", "application/octet-stream")
             except DisallowedUpstreamError as exc:
                 state.inc("blocked_disallowed_url")
-                self._send_block(f"Hedgerow Protect blocked {filename}: {exc}", head_only=head_only)
+                self._send_block(f"Buckthorn proxy blocked {filename}: {exc}", head_only=head_only)
                 return
             except ArtifactTooLargeError as exc:
                 state.inc("blocked_size_cap")
                 self._send_block(
-                    f"Hedgerow Protect blocked {filename} (not_verified): {exc}",
+                    f"Buckthorn proxy blocked {filename} (not_verified): {exc}",
                     head_only=head_only,
                 )
                 return
@@ -984,7 +982,7 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
             except (urllib.error.URLError, OSError, ValueError) as exc:
                 state.inc("blocked_upstream_error")
                 self._send_block(
-                    f"Hedgerow Protect upstream error for {filename}: {exc}",
+                    f"Buckthorn proxy upstream error for {filename}: {exc}",
                     status=502,
                     head_only=head_only,
                 )
@@ -1011,7 +1009,7 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
             if verdict == "flagged":
                 state.inc("blocked_flagged")
                 self._send_block(
-                    f"Hedgerow Protect blocked {filename} (flagged):\n"
+                    f"Buckthorn proxy blocked {filename} (flagged):\n"
                     f"{_format_bkt_findings(result.findings)}",
                     head_only=head_only,
                 )
@@ -1019,7 +1017,7 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
             if verdict != "clean":
                 state.inc("blocked_not_verified")
                 self._send_block(
-                    f"Hedgerow Protect blocked {filename} ({verdict}):\n"
+                    f"Buckthorn proxy blocked {filename} ({verdict}):\n"
                     f"{_format_bkt_findings(result.findings)}",
                     head_only=head_only,
                 )
@@ -1070,7 +1068,7 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
                 )
             except DisallowedUpstreamError as exc:
                 state.inc("blocked_disallowed_url")
-                self._send_block(f"Hedgerow Protect blocked {fname}: {exc}", head_only=head_only)
+                self._send_block(f"Buckthorn proxy blocked {fname}: {exc}", head_only=head_only)
                 return
             except urllib.error.HTTPError as exc:
                 err_body = exc.read(4096) if not head_only else b""
@@ -1082,7 +1080,7 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
             except (urllib.error.URLError, OSError, ValueError) as exc:
                 state.inc("blocked_upstream_error")
                 self._send_block(
-                    f"Hedgerow Protect upstream error for {fname}: {exc}",
+                    f"Buckthorn proxy upstream error for {fname}: {exc}",
                     status=502,
                     head_only=head_only,
                 )
@@ -1109,7 +1107,7 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
                     if scanner is None:
                         state.inc("blocked_not_verified")
                         self._send_block(
-                            f"Hedgerow Protect blocked {fname} (not_verified): "
+                            f"Buckthorn proxy blocked {fname} (not_verified): "
                             "hayward is not installed",
                             head_only=head_only,
                         )
@@ -1118,7 +1116,7 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
                     if len(prefix) < 8:
                         state.inc("blocked_not_verified")
                         self._send_block(
-                            f"Hedgerow Protect blocked {fname} (not_verified): "
+                            f"Buckthorn proxy blocked {fname} (not_verified): "
                             "truncated safetensors header",
                             head_only=head_only,
                         )
@@ -1127,7 +1125,7 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
                     if header_size > _SAFETENSORS_MAX_HEADER or 8 + header_size > declared_len:
                         state.inc("blocked_flagged")
                         self._send_block(
-                            f"Hedgerow Protect blocked {fname} (flagged): "
+                            f"Buckthorn proxy blocked {fname} (flagged): "
                             f"invalid safetensors header size {header_size}",
                             head_only=head_only,
                         )
@@ -1136,7 +1134,7 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
                     if len(header_bytes) != 8 + header_size:
                         state.inc("blocked_not_verified")
                         self._send_block(
-                            f"Hedgerow Protect blocked {fname} (not_verified): "
+                            f"Buckthorn proxy blocked {fname} (not_verified): "
                             "incomplete safetensors header",
                             head_only=head_only,
                         )
@@ -1148,7 +1146,7 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
                             "blocked_flagged" if verdict == "flagged" else "blocked_not_verified"
                         )
                         self._send_block(
-                            f"Hedgerow Protect blocked {fname} ({verdict}):\n"
+                            f"Buckthorn proxy blocked {fname} ({verdict}):\n"
                             f"{_format_hw_findings(findings, fname)}",
                             head_only=head_only,
                         )
@@ -1157,10 +1155,10 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
                     self.send_response(200)
                     self.send_header("Content-Type", ctype)
                     self.send_header("Content-Length", str(declared_len))
-                    self.send_header("X-Hedgerow-Protect", "active")
+                    self.send_header("X-Hedgerow-Proxy", "active")
                     self.send_header("X-Hedgerow-Scan", "stream-clean")
                     for k, v in out_headers.items():
-                        if k.lower() not in _HOP_BY_HOP and k.lower() != "x-hedgerow-protect":
+                        if k.lower() not in _HOP_BY_HOP and k.lower() != "x-hedgerow-proxy":
                             self.send_header(k, v)
                     self.send_header("Connection", "close")
                     self.end_headers()
@@ -1178,7 +1176,7 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
                 except ArtifactTooLargeError as exc:
                     state.inc("blocked_size_cap")
                     self._send_block(
-                        f"Hedgerow Protect blocked {fname} (not_verified): {exc}",
+                        f"Buckthorn proxy blocked {fname} (not_verified): {exc}",
                         head_only=head_only,
                     )
                     return
@@ -1211,7 +1209,7 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
                     )
                     state.inc(key)
                     self._send_block(
-                        f"Hedgerow Protect blocked {fname} ({result.verdict}):\n"
+                        f"Buckthorn proxy blocked {fname} ({result.verdict}):\n"
                         f"{_format_bkt_findings(result.findings)}",
                         head_only=head_only,
                     )
@@ -1221,8 +1219,7 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
                 if scanner is None:
                     state.inc("blocked_not_verified")
                     self._send_block(
-                        f"Hedgerow Protect blocked {fname} (not_verified): "
-                        "hayward is not installed",
+                        f"Buckthorn proxy blocked {fname} (not_verified): hayward is not installed",
                         head_only=head_only,
                     )
                     return
@@ -1232,7 +1229,7 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
                     key = "blocked_flagged" if verdict == "flagged" else "blocked_not_verified"
                     state.inc(key)
                     self._send_block(
-                        f"Hedgerow Protect blocked {fname} ({verdict}):\n"
+                        f"Buckthorn proxy blocked {fname} ({verdict}):\n"
                         f"{_format_hw_findings(findings, fname)}",
                         head_only=head_only,
                     )
@@ -1246,7 +1243,7 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
             out_headers["X-Hedgerow-Scan"] = "clean"
             self._send_bytes(200, data, ctype, out_headers, head_only=head_only)
 
-    return ProtectProxyHandler
+    return ProxyHandler
 
 
 def _hw_verdict(findings: list[Any]) -> str:
