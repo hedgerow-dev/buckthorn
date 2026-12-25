@@ -2,13 +2,14 @@
 
     buckthorn mcp
 
-Three tools: `scan_path` for wheels and sdists on disk, `check_release` for
-name==version on PyPI, and `check_mcp_config` for the servers an MCP config
-launches. The logic is the plain functions of the same names, which need
-nothing beyond the core package; only `serve()` imports the MCP SDK (the
-optional `buckthorn[mcp]` extra). Nothing read is installed, imported or run.
-Only `check_release` and `check_mcp_config` use the network, under the same
-rules as `buckthorn check`.
+Five tools for Python, npm, NuGet and Hugging Face: `scan_path` for local
+artifacts or model folders, `check_release` for PyPI, npm or NuGet releases,
+`check_mcp_config` for the servers an MCP config launches, `diff_releases` for
+comparing two releases, and `check_hf_repo` for Hugging Face remote code.
+The logic is plain functions, which need nothing beyond the core package; only
+`serve()` imports the MCP SDK (the optional `buckthorn[mcp]` extra). Nothing
+read is installed, imported or run. Network tools follow the same rules as
+`buckthorn check` and `buckthorn hf`.
 """
 
 from __future__ import annotations
@@ -17,8 +18,8 @@ import json
 from pathlib import Path
 from typing import Any
 
-from buckthorn import lock, mcp_config
-from buckthorn.cli import InputError, artifacts, json_report, scan_file
+from buckthorn import hf, lock, mcp_config
+from buckthorn.cli import InputError, _diff, artifacts, json_report, scan_file
 
 
 def scan_path(path: str) -> dict[str, Any]:
@@ -38,12 +39,39 @@ def scan_path(path: str) -> dict[str, Any]:
         raise ValueError(str(exc)) from exc
 
 
-def check_release(name: str, version: str) -> dict[str, Any]:
-    """Fetch the file of name==version this machine would install from PyPI, check its
-    sha256 and scan it. Raises ValueError when PyPI has no such release or file."""
+def check_release(name: str, version: str, ecosystem: str = "pypi") -> dict[str, Any]:
+    """Fetch a release from PyPI, npm or NuGet, check its hash where available,
+    and scan it. Raises ValueError for an unknown ecosystem or fetch error."""
+    eco = ecosystem.strip().lower()
     try:
-        return json_report([lock.scan_release(name, version)])
+        if eco == "pypi":
+            result = lock.scan_release(name, version)
+        elif eco == "npm":
+            _, result = lock.scan_npm_release(name, version)
+        elif eco == "nuget":
+            result = lock.scan_nuget_release(name, version)
+        else:
+            raise ValueError(f"unsupported ecosystem {ecosystem!r}; expected pypi, npm or nuget")
+        return json_report([result])
     except lock.FetchError as exc:
+        raise ValueError(str(exc)) from exc
+
+
+def diff_releases(old: str, new: str) -> dict[str, Any]:
+    """Report only what an upgrade adds between two local artifacts or package
+    specs (name==version, npm:name@version, nuget:Id==version)."""
+    try:
+        return json_report([_diff(old, new, cache_dir=None)])
+    except InputError as exc:
+        raise ValueError(str(exc)) from exc
+
+
+def check_hf_repo(repo: str) -> dict[str, Any]:
+    """Fetch and scan the remote code a Hugging Face model repo runs at load
+    with trust_remote_code=True (org/name or org/name@commit)."""
+    try:
+        return json_report([hf.scan_repo(repo)])
+    except ValueError as exc:
         raise ValueError(str(exc)) from exc
 
 
@@ -75,11 +103,11 @@ def serve() -> None:
         annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False),
     )
     def scan_path_tool(path: str) -> str:
-        """Check a Python wheel or sdist (or a folder of them) without installing it.
+        """Check a package file (.whl, .tar.gz, .tgz, .nupkg, .vsix), folder of
+        them, or a Hugging Face model folder without installing or running it.
 
         Returns JSON with a verdict (clean, flagged or not_verified) and the
-        findings: code that runs at install, start-up or import, hidden code,
-        unexpected binaries. Call this before installing a package file.
+        findings. Call this before installing or loading a local artifact.
         """
         try:
             return json.dumps(scan_path(path))
@@ -90,15 +118,41 @@ def serve() -> None:
         name="check_release",
         annotations=ToolAnnotations(read_only_hint=True, open_world_hint=True),
     )
-    def check_release_tool(name: str, version: str) -> str:
-        """Check a PyPI release (name and exact version) before installing it.
+    def check_release_tool(name: str, version: str, ecosystem: str = "pypi") -> str:
+        """Check a PyPI, npm or NuGet release before installing it.
 
-        Fetches the file this machine would install, checks its hash, and scans
-        it without installing it. Returns JSON with a verdict (clean, flagged or
-        not_verified) and the findings. Call this before `pip install name==version`.
+        Fetches from the official registry, checks its hash where available
+        (including npm manifest confusion), and scans it without installing it.
+        ecosystem is "pypi" (default), "npm", or "nuget".
         """
         try:
-            return json.dumps(check_release(name, version))
+            return json.dumps(check_release(name, version, ecosystem=ecosystem))
+        except (OSError, ValueError) as exc:
+            raise ToolError(str(exc)) from exc
+
+    @server.tool(
+        name="diff_releases",
+        annotations=ToolAnnotations(read_only_hint=True, open_world_hint=True),
+    )
+    def diff_releases_tool(old: str, new: str) -> str:
+        """Report only new findings added between two artifacts or package specs
+        (name==version, npm:name@version, nuget:Id==version).
+        """
+        try:
+            return json.dumps(diff_releases(old, new))
+        except (OSError, ValueError) as exc:
+            raise ToolError(str(exc)) from exc
+
+    @server.tool(
+        name="check_hf_repo",
+        annotations=ToolAnnotations(read_only_hint=True, open_world_hint=True),
+    )
+    def check_hf_repo_tool(repo: str) -> str:
+        """Read the remote Python code a Hugging Face model repo runs at load
+        with trust_remote_code=True (org/name or org/name@commit).
+        """
+        try:
+            return json.dumps(check_hf_repo(repo))
         except (OSError, ValueError) as exc:
             raise ToolError(str(exc)) from exc
 

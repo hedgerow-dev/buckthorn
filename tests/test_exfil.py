@@ -174,3 +174,31 @@ def test_wheel_test_file_still_counts(make_wheel):
     findings = scan_wheel(make_wheel({"pkg/__init__.py": "", "pkg/tests/test_x.py": _send(HOOK)}))
     assert _rules(findings) == ["BKT-EXFIL-001"]
     assert findings[0].severity.value == "medium"
+
+
+@pytest.mark.parametrize(
+    ("url", "expected"),
+    [
+        ("http://54.85.145.93:8080/p", "BKT-EXFIL-003"),
+        ("https://files.catbox.moe/abc.exe", "BKT-EXFIL-004"),
+        ("https://x1y2.ngrok-free.app/c", "BKT-EXFIL-004"),
+        ("https://pastebin.com/raw/abc", "BKT-EXFIL-004"),
+    ],
+)
+def test_public_ip_and_drop_hosts_in_python_are_flagged(make_wheel, url, expected):
+    findings = scan_wheel(make_wheel({"pkg/__init__.py": _send(url)}))
+    assert _rules(findings) == [expected]
+    assert findings[0].severity.value == "medium"
+
+
+@pytest.mark.parametrize("url", ["http://127.0.0.1:8080/x", "https://1.1.1.1/dns-query"])
+def test_private_ip_and_dns_resolver_are_clean(make_wheel, url):
+    assert scan_wheel(make_wheel({"pkg/__init__.py": _send(url)})) == []
+
+
+def test_invisible_character_run_in_python_is_high(make_wheel):
+    hidden = "\ufe00" * 20
+    findings = scan_wheel(make_wheel({"pkg/__init__.py": f"x = 1  # {hidden}\n"}))
+    assert _rules(findings) == ["BKT-HIDE-005"]
+    assert findings[0].severity.value == "high"
+    assert findings[0].metadata["lines"] == [1]

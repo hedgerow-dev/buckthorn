@@ -12,21 +12,27 @@ from __future__ import annotations
 
 import base64
 import binascii
+import concurrent.futures
 import contextlib
+import contextvars
 import datetime
 import functools
 import hashlib
+import http.client
 import io
 import json
 import os
 import platform
+import posixpath
 import re
 import secrets
+import ssl
 import stat
 import struct
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import tomllib
 import urllib.error
@@ -42,8 +48,8 @@ from packaging.tags import Tag, sys_tags
 from packaging.utils import InvalidWheelFilename, canonicalize_name, parse_wheel_filename
 from packaging.version import InvalidVersion, Version
 
-from buckthorn import nuget
-from buckthorn.findings import Finding, Result, Severity
+from buckthorn import npm, nuget
+from buckthorn.findings import Finding, Result, Severity, new_findings
 from buckthorn.scan import (
     ARTIFACT_SUFFIXES,
     MAX_MEMBERS,
@@ -57,9 +63,12 @@ from buckthorn.scan import (
 MAX_DOWNLOAD_BYTES = MAX_TOTAL_BYTES
 MAX_INDEX_BYTES = 16 * 1024 * 1024
 MAX_LOCKFILE_BYTES = 64 * 1024 * 1024
+_MAX_WORKERS = 8
+_MAX_REDIRECTS = 5
 _ALLOWED_HOSTS = frozenset({"pypi.org", "files.pythonhosted.org"})
 _NPM_HOSTS = frozenset({"registry.npmjs.org"})
-NPM_LOCKFILES = ("package-lock.json", "npm-shrinkwrap.json")
+_ALL_HOSTS = _ALLOWED_HOSTS | _NPM_HOSTS | frozenset({"api.nuget.org"})
+NPM_LOCKFILES = ("package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml")
 NPM_NAMED = ("", "http", "https")  # resolved URL schemes that keep npm's package names
 _NUGET_HOSTS = frozenset({"api.nuget.org"})
 NUGET_LOCKFILES = ("packages.lock.json", "packages.config")
@@ -102,6 +111,339 @@ class Pin:
     @property
     def label(self) -> str:
         return f"{self.name}=={self.version}" if self.version else self.name
+
+
+def is_lockfile(path: Path) -> bool:
+    """True when path's name is a lockfile format Buckthorn checks."""
+    return (
+        path.name in ("uv.lock", "poetry.lock", *NPM_LOCKFILES, *NUGET_LOCKFILES)
+        or path.suffix in (".txt", ".in")
+        or path.name.startswith("requirements")
+    )
+
+
+def _diff_pin_entry(
+    old_ver: str, old_results: list[Result], new_ver: str, new_results: list[Result]
+) -> list[Result]:
+    """Compare old and new Result sets for one upgraded package."""
+    old_findings = [f for r in old_results for f in r.findings]
+    old_paths = [r.path for r in old_results]
+    out: list[Result] = []
+    for nr in new_results:
+        findings = new_findings(old_findings, nr.findings, old_ver, new_ver)
+        if (
+            old_paths
+            and all(p.lower().endswith(".whl") for p in old_paths)
+            and nr.path.lower().endswith((".tar.gz", ".tgz", ".tar.bz2", ".tar.xz", ".tar", ".zip"))
+        ):
+            msg = (
+                f"{old_paths[0]} installed as a wheel; {nr.path} is an sdist, "
+                "so installing it now builds from source and runs install-time code"
+            )
+            findings.append(Finding("BKT-DIFF-001", msg, Severity.MEDIUM, nr.path))
+        if findings:
+            out.append(Result(nr.path, nr.sha256, findings))
+    return out
+
+
+def diff_lockfiles(
+    old_path: Path,
+    new_path: Path,
+    fetch: Fetch | None = None,
+    cache_dir: Path | None = None,
+    progress: Callable[[str], None] | None = None,
+    all_files: bool = False,
+) -> list[Result]:
+    """Compare two lockfiles: skip unchanged pins (0 fetches), fully check added
+    pins, and report only new findings for upgraded pins."""
+    fetch = fetch or fetch_url
+    progress = progress or (lambda _: None)
+    with tempfile.TemporaryDirectory(prefix="buckthorn-") as tmp:
+        cache = cache_dir or Path(tmp)
+        if new_path.name in NPM_LOCKFILES and old_path.name in NPM_LOCKFILES:
+            return _diff_npm_locks(old_path, new_path, fetch, cache, progress, all_files)
+        if new_path.name in NUGET_LOCKFILES and old_path.name in NUGET_LOCKFILES:
+            return _diff_nuget_locks(old_path, new_path, fetch, cache, progress)
+        if new_path.name not in (*NPM_LOCKFILES, *NUGET_LOCKFILES) and old_path.name not in (
+            *NPM_LOCKFILES,
+            *NUGET_LOCKFILES,
+        ):
+            return _diff_pypi_locks(old_path, new_path, fetch, cache, progress, all_files)
+        return check(new_path, fetch=fetch, cache_dir=cache, progress=progress, all_files=all_files)
+
+
+def _diff_pypi_locks(
+    old_path: Path,
+    new_path: Path,
+    fetch: Fetch,
+    cache: Path,
+    progress: Callable[[str], None],
+    all_files: bool,
+) -> list[Result]:
+    def key_of(pin: Pin) -> str:
+        return re.sub(r"[-_.]+", "-", pin.name).lower()
+
+    def fp_of(pin: Pin) -> tuple:
+        return (
+            key_of(pin),
+            pin.version,
+            pin.problem,
+            tuple(sorted((f.sha256, f.filename or "", f.url or "") for f in pin.files)),
+        )
+
+    old_pins = [p for p in parse(old_path) if not p.skip]
+    old_fps = {fp_of(p) for p in old_pins}
+    old_by_name: dict[str, list[Pin]] = {}
+    for p in old_pins:
+        old_by_name.setdefault(key_of(p), []).append(p)
+    results: list[Result] = []
+    for pin in parse(new_path):
+        if pin.skip or fp_of(pin) in old_fps:
+            continue
+        if pin.problem:
+            results.append(_gap(pin.label, "", pin.problem))
+            continue
+        new_res = _check_pin(pin, fetch, cache, progress, all_files)
+        prev_list = [p for p in old_by_name.get(key_of(pin), []) if not p.problem]
+        if not prev_list:
+            results.extend(new_res)
+        else:
+            old = prev_list[0]
+            old_res = _check_pin(old, fetch, cache, lambda _: None, all_files)
+            results.extend(_diff_pin_entry(old.version, old_res, pin.version, new_res))
+    return results
+
+
+def _entry_platform_fp(entry: dict) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    os_vals = tuple(sorted(str(v) for v in (entry.get("os") or [])))
+    cpu_vals = tuple(sorted(str(v) for v in (entry.get("cpu") or [])))
+    return os_vals, cpu_vals
+
+
+def _npm_lock_map(path: Path) -> tuple[dict[str, tuple[str, str, str, dict]] | None, list[Result]]:
+    """Map lock path -> (fingerprint, package name, version, raw entry) for npm lockfiles."""
+    if path.name in ("yarn.lock", "pnpm-lock.yaml"):
+        text = read_lockfile_text(path)
+        entries, gaps = (
+            _parse_yarn_lock(text) if path.name == "yarn.lock" else _parse_pnpm_lock(text)
+        )
+        if gaps:
+            return None, gaps
+        out: dict[str, tuple[str, str, str, dict]] = {}
+        for idx, (n, v, e) in enumerate(entries):
+            plat = _entry_platform_fp(e)
+            fp = f"{n}\0{v}\0{e.get('resolved', '')}\0{e.get('integrity', '')}\0{plat}"
+            out[f"{n}@{v}#{idx}"] = (fp, n, v, e)
+        return out, []
+    try:
+        data = json.loads(read_lockfile_text(path))
+    except RecursionError:
+        raise ValueError("JSON nested too deeply to parse") from None
+    packages = data.get("packages") if isinstance(data, dict) else None
+    if not isinstance(packages, dict):
+        return None, [_gap(path.name, "", "no 'packages' map (lockfileVersion 1?)")]
+    by_key: dict[str, tuple[str, str, str, dict]] = {}
+    for key, entry in sorted(packages.items()):
+        if (
+            not key
+            or not isinstance(entry, dict)
+            or entry.get("link")
+            or "node_modules/" not in key
+        ):
+            continue
+        name = str(entry.get("name") or key.rsplit("node_modules/", 1)[-1])
+        version = str(entry.get("version", ""))
+        integrity = str(entry.get("integrity", ""))
+        resolved = str(entry.get("resolved", ""))
+        plat = _entry_platform_fp(entry)
+        fp = f"{name}\0{version}\0{resolved}\0{integrity}\0{plat}"
+        by_key[key] = (fp, name, version, entry)
+    return by_key, []
+
+
+def _diff_npm_locks(
+    old_path: Path,
+    new_path: Path,
+    fetch: Fetch,
+    cache: Path,
+    progress: Callable[[str], None],
+    all_files: bool,
+) -> list[Result]:
+    old_map, _ = _npm_lock_map(old_path)
+    new_map, gaps = _npm_lock_map(new_path)
+    if new_map is None or old_map is None:
+        return gaps or check(
+            new_path, fetch=fetch, cache_dir=cache, progress=progress, all_files=all_files
+        )
+    here = npm_platform()
+    old_fps = {fp for fp, _, _, _ in old_map.values()}
+    old_by_name: dict[str, list[tuple[str, dict]]] = {}
+    for _, (_, name, ver, entry) in old_map.items():
+        if all_files or all(
+            npm_allows(entry.get(field) or [], val)
+            for field, val in zip(("os", "cpu"), here, strict=True)
+        ):
+            old_by_name.setdefault(name, []).append((ver, entry))
+    results: list[Result] = []
+    seen_sha: set[str] = set()
+    fetched_at: dict[str, Path] = {}
+    listed: dict[Path, dict[str, tuple[str, str]]] = {}
+    off_platform: set[str] = set()
+
+    def ensure_cached(name: str, ver: str, entry: dict, emit_progress: bool) -> Result | None:
+        url, sha512 = entry.get("resolved"), _sha512_of(entry.get("integrity"))
+        if url is None and sha512:
+            base = name.rsplit("/", 1)[-1]
+            url = f"https://registry.npmjs.org/{name}/-/{base}-{ver}.tgz"
+        fetched = _npm_tarball(url)
+        problem = _npm_entry_error(name, ver, url, sha512, fetched)
+        if problem or fetched is None:
+            return _gap(f"{name}=={ver}", "", problem or "")
+        label = f"{name}-{ver}.tgz"
+        if emit_progress:
+            progress(label)
+        return _fetch_and_scan(fetched[2], sha512, str(url), fetch, cache, "sha512", label)[0]
+
+    for lock_key, (fp, name, ver, entry) in sorted(new_map.items()):
+        parents = [
+            lock_key[:i] for i in range(len(lock_key)) if lock_key.startswith("/node_modules/", i)
+        ]
+        if any(p in off_platform for p in parents):
+            continue
+        fits = all_files or all(
+            npm_allows(entry.get(field) or [], val)
+            for field, val in zip(("os", "cpu"), here, strict=True)
+        )
+        if not fits:
+            off_platform.add(lock_key)
+            continue
+        sha512 = _sha512_of(entry.get("integrity"))
+        if fp in old_fps:
+            url = entry.get("resolved")
+            if url is None and sha512:
+                base = name.rsplit("/", 1)[-1]
+                url = f"https://registry.npmjs.org/{name}/-/{base}-{ver}.tgz"
+            fetched = _npm_tarball(url)
+            if fetched is not None and sha512:
+                target = cache / sha512 / fetched[2]
+                if target.is_file():
+                    fetched_at[lock_key] = target
+            continue
+        bundle_shape = not entry.get("resolved") and not entry.get("integrity")
+        if bundle_shape:
+            parent = next((p for p in reversed(parents) if p in new_map), None)
+            if parent and parent not in fetched_at:
+                _, p_name, p_ver, p_entry = new_map[parent]
+                p_url, p_sha = p_entry.get("resolved"), _sha512_of(p_entry.get("integrity"))
+                if p_url is None and p_sha:
+                    p_base = p_name.rsplit("/", 1)[-1]
+                    p_url = f"https://registry.npmjs.org/{p_name}/-/{p_base}-{p_ver}.tgz"
+                p_fetched = _npm_tarball(p_url)
+                if p_fetched is not None and p_sha and allowed_url(p_url, _NPM_HOSTS):
+                    ensure_cached(p_name, p_ver, p_entry, False)
+                    target = cache / p_sha / p_fetched[2]
+                    if target.is_file():
+                        fetched_at[parent] = target
+            if _bundled_in(lock_key, parents, fetched_at, listed) is not None:
+                continue
+        if sha512 and sha512 in seen_sha:
+            continue
+        if sha512:
+            seen_sha.add(sha512)
+        new_res = ensure_cached(name, ver, entry, True)
+        if new_res is None:
+            continue
+        url = entry.get("resolved")
+        if url is None and sha512:
+            url = f"https://registry.npmjs.org/{name}/-/{name.rsplit('/', 1)[-1]}-{ver}.tgz"
+        fetched = _npm_tarball(url)
+        if fetched is not None and sha512:
+            target = cache / sha512 / fetched[2]
+            if target.is_file():
+                fetched_at[lock_key] = target
+        prev = old_by_name.get(name)
+        if not prev or any(f.rule_id in ("BKT-LOCK-001", "BKT-LOCK-002") for f in new_res.findings):
+            results.append(new_res)
+            continue
+        old_ver, old_entry = prev[0]
+        old_res = ensure_cached(name, old_ver, old_entry, False)
+        if old_res is None:
+            results.append(new_res)
+        else:
+            results.extend(_diff_pin_entry(old_ver, [old_res], ver, [new_res]))
+    return results
+
+
+def _scan_nuget_pin(
+    package_id: str,
+    version: str,
+    sha512: str | None,
+    fetch: Fetch,
+    cache: Path,
+    progress: Callable[[str], None],
+) -> Result:
+    normalized = _nuget_version(version)
+    if not (_NUGET_ID.fullmatch(package_id) and len(package_id) <= 100 and normalized):
+        label = f"{package_id[:100]} {version[:64]}"
+        return _gap(label, "", "not a plain NuGet id and exact version")
+    label = f"{package_id}.{normalized}.nupkg"
+    if sha512 == "":
+        return _gap(label, "", "no sha512 contentHash, so the package cannot be checked")
+    filename = label.lower()
+    url = f"{_NUGET_FLAT}/{package_id.lower()}/{normalized.lower()}/{filename}"
+    progress(label)
+    if sha512 is not None:
+        return _fetch_and_scan(filename, sha512, url, fetch, cache, "nuget", label)[0]
+    try:
+        body = fetch(url, MAX_DOWNLOAD_BYTES)
+    except FetchError as exc:
+        return _gap(label, "", f"could not fetch: {exc}")
+    sha256 = hashlib.sha256(body).hexdigest()
+    target = cache / sha256 / filename
+    try:
+        _store(target, body)
+    except FetchError as exc:
+        return _gap(label, sha256, str(exc))
+    message = "packages.config pins no hash: this is what nuget.org serves now"
+    note = Finding("BKT-LOCK-004", message, Severity.INFO, url)
+    findings = scan_artifact(target, body)
+    del body
+    return Result(label, sha256, [*findings, note])
+
+
+def _diff_nuget_locks(
+    old_path: Path,
+    new_path: Path,
+    fetch: Fetch,
+    cache: Path,
+    progress: Callable[[str], None],
+) -> list[Result]:
+    def load_pins(path: Path) -> tuple[list[NuGetPin], list[Result]]:
+        data = read_lockfile(path)
+        if path.name == "packages.lock.json":
+            return _nuget_lock_pins(data)
+        return _packages_config_pins(data)
+
+    old_pins, _ = load_pins(old_path)
+    new_pins, results = load_pins(new_path)
+    old_exact = {(pid.lower(), (_nuget_version(ver) or ver).lower(), h) for pid, ver, h in old_pins}
+    old_by_id: dict[str, tuple[str, str, str | None]] = {}
+    for pid, ver, h in old_pins:
+        old_by_id.setdefault(pid.lower(), (pid, ver, h))
+    seen: set[tuple[str, str, str | None]] = set()
+    for pid, ver, h in new_pins:
+        key = (pid.lower(), (_nuget_version(ver) or ver).lower(), h)
+        if key in seen or key in old_exact:
+            continue
+        seen.add(key)
+        new_res = _scan_nuget_pin(pid, ver, h, fetch, cache, progress)
+        prev = old_by_id.get(pid.lower())
+        if not prev or any(f.rule_id in ("BKT-LOCK-001", "BKT-LOCK-002") for f in new_res.findings):
+            results.append(new_res)
+            continue
+        old_res = _scan_nuget_pin(*prev, fetch, cache, lambda _: None)
+        results.extend(_diff_pin_entry(prev[1], [old_res], ver, [new_res]))
+    return results
 
 
 def parse(path: Path) -> list[Pin]:
@@ -225,6 +567,39 @@ def _sha256_of(value: object) -> str:
     return digest.lower() if algorithm == "sha256" else ""
 
 
+def _run_parallel(items: list, fn: Callable) -> list:
+    """Run fn(item) in deterministic order with bounded concurrency and context propagation."""
+    if len(items) <= 1:
+        return [fn(item) for item in items]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(_MAX_WORKERS, len(items))) as pool:
+        futures = [pool.submit(contextvars.copy_context().run, fn, item) for item in items]
+        return [future.result() for future in futures]
+
+
+def _locked_progress(progress: Callable[[str], None]) -> Callable[[str], None]:
+    lock = threading.Lock()
+
+    def wrapped(label: str) -> None:
+        with lock:
+            progress(label)
+
+    return wrapped
+
+
+def _npm_entry_error(
+    name: str, version: str, url: object, sha512: str, fetched: tuple[str, str, str] | None
+) -> str | None:
+    if not allowed_url(url if isinstance(url, str) else None, _NPM_HOSTS):
+        return f"source {url} is not on registry.npmjs.org, not checked"
+    if not sha512:
+        return "no sha512 integrity, so the tarball cannot be checked"
+    if fetched is None:
+        return "not a plain npm registry tarball URL"
+    if fetched[:2] != (name, version):
+        return f"resolved URL is {fetched[0]}@{fetched[1]}, not {name}@{version}"
+    return None
+
+
 def check(
     path: Path,
     fetch: Fetch | None = None,
@@ -242,31 +617,34 @@ def check(
     names is reported with its findings and never fetched.
     """
     fetch = fetch or fetch_url
+    safe_progress = _locked_progress(progress or (lambda _: None))
     if path.name in NPM_LOCKFILES:
-        return _check_npm(
-            path, fetch, cache_dir, progress or (lambda _: None), all_files, known_malware
-        )
+        if path.name == "yarn.lock":
+            return _check_yarn(path, fetch, cache_dir, safe_progress, known_malware)
+        if path.name == "pnpm-lock.yaml":
+            return _check_pnpm(path, fetch, cache_dir, safe_progress, all_files, known_malware)
+        return _check_npm(path, fetch, cache_dir, safe_progress, all_files, known_malware)
     if path.name in NUGET_LOCKFILES:
-        return _check_nuget(path, fetch, cache_dir, progress or (lambda _: None))
+        return _check_nuget(path, fetch, cache_dir, safe_progress)
     pins = parse(path)
-    results: list[Result] = []
     with tempfile.TemporaryDirectory(prefix="buckthorn-") as tmp:
         cache = cache_dir or Path(tmp)
-        for pin in pins:
+
+        def handle_pin(pin: Pin) -> list[Result]:
             if pin.skip:
-                continue
+                return []
             lookup = None if pin.not_indexed else known_malware
             known = lookup("pypi", pin.name, pin.version) if lookup else []
             if stops_download(known):
-                results.append(Result(pin.label, "", known))  # known malware: not fetched
-                continue
+                return [Result(pin.label, "", known)]  # known malware: not fetched
             if pin.problem:
                 found = [_gap(pin.label, "", pin.problem)]
             else:
-                progress_or = progress or (lambda _: None)
-                found = _check_pin(pin, fetch, cache, progress_or, all_files, lookup)
-            results.extend(with_known(found, known, pin.label))
-    return results
+                found = _check_pin(pin, fetch, cache, safe_progress, all_files, lookup)
+            return with_known(found, known, pin.label)
+
+        nested = _run_parallel(pins, handle_pin)
+    return [result for group in nested for result in group]
 
 
 def _check_pin(
@@ -766,99 +1144,420 @@ def _check_npm(
     reported: set[str] = set()  # known-malware hits reported, by name-version.tgz
     fetched_at: dict[str, Path] = {}  # lock key -> its hash-checked tarball in the cache
     listed: dict[Path, dict[str, tuple[str, str]]] = {}  # this run's bundled package.json lists
-    listed: dict[Path, frozenset[str]] = {}  # this run's tarball listings
     off_platform: set[str] = set()  # lock keys npm skips here, and so their nested ones
     here = _npm_platform()
+    # Group entries by node_modules nesting depth so parent tarballs are fetched
+    # before children check _bundled_in(), while each wave runs in parallel.
+    waves: dict[int, list[tuple[str, dict]]] = {}
+    for key, entry in sorted(packages.items()):
+        if not key or not isinstance(entry, dict) or entry.get("link"):
+            continue  # the project, or a workspace link
+        if "node_modules/" not in key:
+            continue  # a workspace folder: its files are in the repository, not fetched
+        depth = key.count("node_modules/")
+        waves.setdefault(depth, []).append((key, entry))
     with tempfile.TemporaryDirectory(prefix="buckthorn-") as tmp:
         cache = cache_dir or Path(tmp)
-        # Sorted, so a package comes before the ones nested under it.
-        for key, entry in sorted(packages.items()):
-            if not key or not isinstance(entry, dict) or entry.get("link"):
-                continue  # the project, or a workspace link
-            if "node_modules/" not in key:
-                continue  # a workspace folder: its files are in the repository, not fetched
-            parents = [key[:i] for i in range(len(key)) if key.startswith("/node_modules/", i)]
-            if any(p in off_platform for p in parents):
-                continue  # nested in a package npm does not install here
-            folder = key.rsplit("node_modules/", 1)[-1]
-            name = str(entry.get("name") or folder)
-            version = str(entry.get("version", ""))
-            url, sha512 = entry.get("resolved"), _sha512_of(entry.get("integrity"))
-            if url is None and sha512:  # npm's omit-lockfile-registry-resolved
-                base = name.rsplit("/", 1)[-1]
-                url = f"https://registry.npmjs.org/{name}/-/{base}-{version}.tgz"
-            # The allowlist matches by name and version, so both come from the
-            # tarball fetched, and an entry that claims another is not trusted.
-            fetched = _npm_tarball(url)
-            bundle_shape = not entry.get("resolved") and not entry.get("integrity")
-            shipped = _bundled_in(key, parents, fetched_at, listed) if bundle_shape else None
-            known: list[Finding] = []
-            # A registry or a mirror of it (any http(s) tarball) keeps npm's names; git
-            # and file: sources are someone else's package under that name.
-            if known_malware and urllib.parse.urlparse(str(url or "")).scheme in NPM_NAMED:
-                # Every name it goes by: the lockfile's, its folder's, and its tarball's
-                # (for a bundled one, its package.json's).
-                named = {(name, version), (folder, version)} | ({fetched[:2]} if fetched else set())
-                named |= {shipped} if shipped and all(shipped) else set()
-                hits = {(n, v): known_malware("npm", n, v) for n, v in sorted(named)}
-                if any(stops_download(found) for found in hits.values()):
-                    for (n, v), found in hits.items():  # each under its own name, not fetched
-                        if stops_download(found) and f"{n}-{v}.tgz" not in reported:
-                            results.append(Result(f"{n}-{v}.tgz", "", found))
-                            reported.add(f"{n}-{v}.tgz")
-                    continue
-                known = [f for found in hits.values() for f in found]
-            if shipped is not None:
-                # Shipped inside a parent tarball that was read, so it is named by the
-                # package.json there, not by the lockfile.
-                if not all(shipped) or shipped != (name, version):
-                    said = "@".join(shipped) if all(shipped) else "no name and version"
-                    message = (
-                        f"bundled package.json says {said}, the lockfile says {name}@{version}"
+        for depth in sorted(waves):
+            to_fetch: list[tuple[str, str, str, str, list[Finding]]] = []
+            keys_by_sha: dict[str, list[str]] = {}
+            filename_by_sha: dict[str, str] = {}
+            for key, entry in waves[depth]:
+                parents = [key[:i] for i in range(len(key)) if key.startswith("/node_modules/", i)]
+                if any(p in off_platform for p in parents):
+                    continue  # nested in a package npm does not install here
+                folder = key.rsplit("node_modules/", 1)[-1]
+                name = str(entry.get("name") or folder)
+                version = str(entry.get("version", ""))
+                url, sha512 = entry.get("resolved"), _sha512_of(entry.get("integrity"))
+                if url is None and sha512:  # npm's omit-lockfile-registry-resolved
+                    base = name.rsplit("/", 1)[-1]
+                    url = f"https://registry.npmjs.org/{name}/-/{base}-{version}.tgz"
+                fetched = _npm_tarball(url)
+                bundle_shape = not entry.get("resolved") and not entry.get("integrity")
+                shipped = _bundled_in(key, parents, fetched_at, listed) if bundle_shape else None
+                known: list[Finding] = []
+                if known_malware and urllib.parse.urlparse(str(url or "")).scheme in NPM_NAMED:
+                    named = {(name, version), (folder, version)} | (
+                        {fetched[:2]} if fetched else set()
                     )
-                    results.extend(with_known([_gap(f"{name}=={version}", "", message)], known))
+                    named |= {shipped} if shipped and all(shipped) else set()
+                    hits = {(n, v): known_malware("npm", n, v) for n, v in sorted(named)}
+                    if any(stops_download(found) for found in hits.values()):
+                        for (n, v), found in hits.items():
+                            if stops_download(found) and f"{n}-{v}.tgz" not in reported:
+                                results.append(Result(f"{n}-{v}.tgz", "", found))
+                                reported.add(f"{n}-{v}.tgz")
+                        continue
+                    known = [f for found in hits.values() for f in found]
+                if shipped is not None:
+                    if not all(shipped) or shipped != (name, version):
+                        said = "@".join(shipped) if all(shipped) else "no name and version"
+                        message = (
+                            f"bundled package.json says {said}, the lockfile says {name}@{version}"
+                        )
+                        results.extend(with_known([_gap(f"{name}=={version}", "", message)], known))
+                        continue
+                    results.extend(with_known([], known, f"{name}-{version}.tgz"))
                     continue
-                # Allowlisted known malware here was not scanned on its own, so it is a gap.
-                results.extend(with_known([], known, f"{name}-{version}.tgz"))
-                continue
-            problem = (
-                f"source {url} is not on registry.npmjs.org, not checked"
-                if not allowed_url(url, _NPM_HOSTS)
-                else "no sha512 integrity, so the tarball cannot be checked"
-                if not sha512
-                else "not a plain npm registry tarball URL"
-                if fetched is None
-                else f"resolved URL is {fetched[0]}@{fetched[1]}, not {name}@{version}"
-                if fetched[:2] != (name, version)
-                else None
-            )
-            if problem or fetched is None:
-                results.extend(with_known([_gap(f"{name}=={version}", "", problem or "")], known))
-                continue
-            filename = fetched[2]
-            label = f"{name}-{version}.tgz"
-            fits = all(
-                _npm_allows(entry.get(field) or [], value)
-                for field, value in zip(("os", "cpu"), here, strict=True)
-            )
-            if not (fits or all_files):
-                off_platform.add(key)
-                message = "npm does not install this package on this machine (os, cpu), not checked"
-                info = Finding("BKT-LOCK-003", message + " (--all-files)", Severity.INFO, label)
-                results.extend(with_known([Result(label, "", [info])], known))
-                continue
-            # Same integrity, same bytes: scanned once. Only a scanned copy counts.
-            if sha512 not in seen:
+                problem = _npm_entry_error(name, version, url, sha512, fetched)
+                if problem or fetched is None:
+                    results.extend(
+                        with_known([_gap(f"{name}=={version}", "", problem or "")], known)
+                    )
+                    continue
+                filename = fetched[2]
+                label = f"{name}-{version}.tgz"
+                fits = all(
+                    _npm_allows(entry.get(field) or [], value)
+                    for field, value in zip(("os", "cpu"), here, strict=True)
+                )
+                if not (fits or all_files):
+                    off_platform.add(key)
+                    message = (
+                        "npm does not install this package on this machine (os, cpu), not checked"
+                    )
+                    info = Finding("BKT-LOCK-003", message + " (--all-files)", Severity.INFO, label)
+                    results.extend(with_known([Result(label, "", [info])], known))
+                    continue
+                keys_by_sha.setdefault(sha512, []).append(key)
+                filename_by_sha[sha512] = filename
+                if sha512 not in seen:
+                    seen.add(sha512)
+                    to_fetch.append((filename, sha512, str(url), label, known))
+                elif known:
+                    results.extend(with_known([], known, label))
+
+            def worker(
+                item: tuple[str, str, str, str, list[Finding]],
+            ) -> tuple[str, Result, list[Finding]]:
+                filename, sha512, url, label, known = item
                 progress(label)
-                args = (filename, sha512, str(url), fetch, cache, "sha512", label)
-                result = _fetch_and_scan(*args)[0]
-                results.extend(with_known([result], known))
-                seen.add(sha512)
+                res = _fetch_and_scan(filename, sha512, url, fetch, cache, "sha512", label)[0]
+                return sha512, res, known
+
+            for sha512, res, known in _run_parallel(to_fetch, worker):
+                results.extend(with_known([res], known))
                 unchecked = {"BKT-LOCK-001", "BKT-LOCK-002"}
-                if not any(f.rule_id in unchecked for f in result.findings):
+                if not any(f.rule_id in unchecked for f in res.findings):
                     verified.add(sha512)
-            if sha512 in verified:
-                fetched_at[key] = cache / sha512 / filename
+            for sha512, keys in keys_by_sha.items():
+                if sha512 in verified:
+                    target = cache / sha512 / filename_by_sha[sha512]
+                    for k in keys:
+                        fetched_at[k] = target
+    return results
+
+
+def _strip_yaml_quotes(value: str) -> str:
+    value = value.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+        return value[1:-1]
+    return value
+
+
+def _split_yarn_header(header: str) -> str:
+    """First selector in a yarn.lock v1 header, respecting quoted commas."""
+    in_quote: str | None = None
+    for i, ch in enumerate(header):
+        if ch in ('"', "'") and (i == 0 or header[i - 1] != "\\"):
+            in_quote = None if in_quote == ch else ch if in_quote is None else in_quote
+        elif ch == "," and in_quote is None:
+            return header[:i].strip()
+    return header.strip()
+
+
+def _parse_yarn_lock(text: str) -> tuple[list[tuple[str, str, dict]], list[Result]]:
+    """Parse yarn.lock v1 entries into (name, version, entry_dict).
+
+    Yarn Berry (__metadata:) is reported as BKT-LOCK-002 (fail closed).
+    """
+    if re.search(r"^__metadata:\s*$", text, re.MULTILINE):
+        msg = "Yarn Berry lockfile (__metadata) is not checked yet"
+        return [], [_gap("yarn.lock", "", msg)]
+    entries: list[tuple[str, str, dict]] = []
+    gaps: list[Result] = []
+    cur_header = ""
+    cur: dict[str, str] = {}
+
+    def flush() -> None:
+        if not cur_header:
+            return
+        spec = _strip_yaml_quotes(_split_yarn_header(cur_header))
+        at = spec.find("@", 1 if spec.startswith("@") else 0)
+        name = spec[:at] if at > 0 else spec
+        if not cur:
+            gaps.append(_gap(name or "yarn.lock", "", "yarn.lock entry has no metadata"))
+            return
+        version = cur.get("version", "")
+        resolved = cur.get("resolved", "")
+        if "#" in resolved:
+            resolved = resolved.split("#", 1)[0]
+        entry: dict = {"version": version}
+        if resolved:
+            entry["resolved"] = resolved
+        if "integrity" in cur:
+            entry["integrity"] = cur["integrity"]
+        entries.append((name, version, entry))
+
+    for raw in text.splitlines():
+        line = raw.rstrip()
+        if not line or line.lstrip().startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip(" \t"))
+        if indent == 0 and line.endswith(":"):
+            flush()
+            cur_header = line[:-1]
+            cur = {}
+        elif cur_header and indent == 2:
+            stripped = line.strip()
+            parts = stripped.split(None, 1)
+            if len(parts) == 2:
+                key, val = parts[0].rstrip(":"), _strip_yaml_quotes(parts[1])
+                if key in ("version", "resolved", "integrity"):
+                    cur[key] = val
+    flush()
+    return entries, gaps
+
+
+def _check_yarn(
+    path: Path,
+    fetch: Fetch,
+    cache_dir: Path | None,
+    progress: Callable[[str], None],
+    known_malware: KnownMalware | None = None,
+) -> list[Result]:
+    entries, gaps = _parse_yarn_lock(read_lockfile_text(path))
+    if gaps:
+        return gaps
+    results: list[Result] = []
+    seen: set[str] = set()
+    reported: set[str] = set()
+    to_fetch: list[tuple[str, str, str, str, list[Finding]]] = []
+    for name, version, entry in entries:
+        url = entry.get("resolved")
+        sha512 = _sha512_of(entry.get("integrity"))
+        fetched = _npm_tarball(url)
+        known: list[Finding] = []
+        if known_malware and urllib.parse.urlparse(str(url or "")).scheme in NPM_NAMED:
+            named = {(name, version)} | ({fetched[:2]} if fetched else set())
+            hits = {(n, v): known_malware("npm", n, v) for n, v in sorted(named)}
+            if any(stops_download(found) for found in hits.values()):
+                for (n, v), found in hits.items():
+                    if stops_download(found) and f"{n}-{v}.tgz" not in reported:
+                        results.append(Result(f"{n}-{v}.tgz", "", found))
+                        reported.add(f"{n}-{v}.tgz")
+                continue
+            known = [f for found in hits.values() for f in found]
+        problem = _npm_entry_error(name, version, url, sha512, fetched)
+        if problem or fetched is None:
+            results.extend(with_known([_gap(f"{name}=={version}", "", problem or "")], known))
+            continue
+        label = f"{name}-{version}.tgz"
+        if sha512 in seen:
+            if known:
+                results.extend(with_known([], known, label))
+            continue
+        seen.add(sha512)
+        to_fetch.append((fetched[2], sha512, str(url), label, known))
+    with tempfile.TemporaryDirectory(prefix="buckthorn-") as tmp:
+        cache = cache_dir or Path(tmp)
+
+        def worker(item: tuple[str, str, str, str, list[Finding]]) -> list[Result]:
+            filename, sha512, url, label, known = item
+            progress(label)
+            res = _fetch_and_scan(filename, sha512, url, fetch, cache, "sha512", label)[0]
+            return with_known([res], known)
+
+        for group in _run_parallel(to_fetch, worker):
+            results.extend(group)
+    return results
+
+
+def _parse_yaml_list(text: str) -> list[str]:
+    text = text.strip()
+    if text.startswith("[") and text.endswith("]"):
+        return [_strip_yaml_quotes(x) for x in text[1:-1].split(",") if x.strip()]
+    return []
+
+
+def _parse_pnpm_lock(text: str) -> tuple[list[tuple[str, str, dict]], list[Result]]:
+    """Parse pnpm-lock.yaml v6/v9 packages block using stdlib only (no PyYAML)."""
+    version_match = re.search(r"^lockfileVersion:\s*['\"]?([^'\"\s]+)", text, re.MULTILINE)
+    lock_ver = version_match.group(1) if version_match else ""
+    if not (lock_ver.startswith("6.") or lock_ver.startswith("9.") or lock_ver in ("6", "9")):
+        msg = f"unsupported pnpm-lock.yaml version {lock_ver!r} (only 6.x and 9.x are read)"
+        return [], [_gap("pnpm-lock.yaml", "", msg)]
+    lines = text.splitlines()
+    in_packages = False
+    saw_packages_section = False
+    cur_key = ""
+    cur_entry: dict = {}
+    in_resolution = False
+    cur_list_key = ""
+    raw_entries: list[tuple[str, dict]] = []
+    gaps: list[Result] = []
+
+    def flush() -> None:
+        if cur_key:
+            raw_entries.append((cur_key, cur_entry))
+
+    for raw in lines:
+        if not raw.strip() or raw.lstrip().startswith("#"):
+            continue
+        indent = len(raw) - len(raw.lstrip(" "))
+        stripped = raw.strip()
+        if indent == 0:
+            if in_packages:
+                flush()
+                cur_key = ""
+                cur_entry = {}
+            in_packages = stripped == "packages:"
+            if in_packages:
+                saw_packages_section = True
+            elif stripped.startswith("packages:") and stripped[9:].strip() not in ("{}", ""):
+                msg = "pnpm-lock.yaml packages block uses unsupported YAML syntax"
+                gaps.append(_gap("pnpm-lock.yaml", "", msg))
+            in_resolution = False
+            cur_list_key = ""
+            continue
+        if not in_packages:
+            continue
+        if indent == 2:
+            if stripped.endswith(":"):
+                flush()
+                cur_key = _strip_yaml_quotes(stripped[:-1])
+                cur_entry = {}
+                in_resolution = False
+                cur_list_key = ""
+            else:
+                msg = "pnpm-lock.yaml package entry uses unsupported YAML syntax"
+                gaps.append(_gap("pnpm-lock.yaml", "", msg))
+            continue
+        if not cur_key:
+            msg = "pnpm-lock.yaml packages block uses unexpected indentation"
+            gaps.append(_gap("pnpm-lock.yaml", "", msg))
+            in_packages = False
+            continue
+        if indent == 4:
+            cur_list_key = ""
+            if stripped == "resolution:":
+                in_resolution = True
+            elif stripped.startswith("resolution:"):
+                in_resolution = False
+                inline = stripped.partition(":")[2].strip()
+                if inline.startswith("{") and inline.endswith("}"):
+                    for part in inline[1:-1].split(","):
+                        k, _, v = part.partition(":")
+                        k = k.strip()
+                        if k in ("integrity", "tarball", "directory", "type"):
+                            cur_entry[k] = _strip_yaml_quotes(v)
+            elif stripped.startswith(("os:", "cpu:")):
+                in_resolution = False
+                k, _, v = stripped.partition(":")
+                items = _parse_yaml_list(v)
+                if items:
+                    cur_entry[k] = items
+                else:
+                    cur_list_key = k
+            else:
+                in_resolution = False
+        elif indent == 6 and in_resolution:
+            k, _, v = stripped.partition(":")
+            k = k.strip()
+            if k in ("integrity", "tarball", "directory", "type"):
+                cur_entry[k] = _strip_yaml_quotes(v)
+        elif indent == 6 and cur_list_key and stripped.startswith("- "):
+            cur_entry.setdefault(cur_list_key, []).append(_strip_yaml_quotes(stripped[2:]))
+    if in_packages:
+        flush()
+
+    if not saw_packages_section and gaps:
+        return [], gaps
+    entries: list[tuple[str, str, dict]] = []
+    for raw_key, info in raw_entries:
+        key = raw_key.split("(", 1)[0].lstrip("/")
+        at = key.find("@", 1 if key.startswith("@") else 0)
+        if at <= 0:
+            entries.append((key, "", info))
+            continue
+        name, version = key[:at], key[at + 1 :]
+        if info.get("tarball"):
+            info["resolved"] = info["tarball"]
+        elif info.get("directory") or info.get("type"):
+            info["resolved"] = str(info.get("directory") or info.get("type"))
+        entries.append((name, version, info))
+    return entries, gaps
+
+
+def _check_pnpm(
+    path: Path,
+    fetch: Fetch,
+    cache_dir: Path | None,
+    progress: Callable[[str], None],
+    all_files: bool,
+    known_malware: KnownMalware | None = None,
+) -> list[Result]:
+    entries, gaps = _parse_pnpm_lock(read_lockfile_text(path))
+    if gaps:
+        return gaps
+    here = _npm_platform()
+    results: list[Result] = []
+    seen: set[str] = set()
+    reported: set[str] = set()
+    to_fetch: list[tuple[str, str, str, str, list[Finding]]] = []
+    for name, version, entry in entries:
+        if entry.get("directory") or entry.get("type"):
+            results.append(_gap(f"{name}=={version}", "", "non-registry pnpm source, not checked"))
+            continue
+        url = entry.get("resolved")
+        sha512 = _sha512_of(entry.get("integrity"))
+        if url is None and sha512 and version:
+            base = name.rsplit("/", 1)[-1]
+            url = f"https://registry.npmjs.org/{name}/-/{base}-{version}.tgz"
+        fetched = _npm_tarball(url)
+        known: list[Finding] = []
+        if known_malware and urllib.parse.urlparse(str(url or "")).scheme in NPM_NAMED:
+            named = {(name, version)} | ({fetched[:2]} if fetched else set())
+            hits = {(n, v): known_malware("npm", n, v) for n, v in sorted(named)}
+            if any(stops_download(found) for found in hits.values()):
+                for (n, v), found in hits.items():
+                    if stops_download(found) and f"{n}-{v}.tgz" not in reported:
+                        results.append(Result(f"{n}-{v}.tgz", "", found))
+                        reported.add(f"{n}-{v}.tgz")
+                continue
+            known = [f for found in hits.values() for f in found]
+        problem = _npm_entry_error(name, version, url, sha512, fetched)
+        if problem or fetched is None:
+            results.extend(with_known([_gap(f"{name}=={version}", "", problem or "")], known))
+            continue
+        label = f"{name}-{version}.tgz"
+        fits = all(
+            _npm_allows(entry.get(field) or [], val)
+            for field, val in zip(("os", "cpu"), here, strict=True)
+        )
+        if not (fits or all_files):
+            msg = "npm does not install this package on this machine (os, cpu), not checked"
+            info = Finding("BKT-LOCK-003", msg + " (--all-files)", Severity.INFO, label)
+            results.extend(with_known([Result(label, "", [info])], known))
+            continue
+        if sha512 in seen:
+            if known:
+                results.extend(with_known([], known, label))
+            continue
+        seen.add(sha512)
+        to_fetch.append((fetched[2], sha512, str(url), label, known))
+    with tempfile.TemporaryDirectory(prefix="buckthorn-") as tmp:
+        cache = cache_dir or Path(tmp)
+
+        def worker(item: tuple[str, str, str, str, list[Finding]]) -> list[Result]:
+            filename, sha512, url, label, known = item
+            progress(label)
+            res = _fetch_and_scan(filename, sha512, url, fetch, cache, "sha512", label)[0]
+            return with_known([res], known)
+
+        for group in _run_parallel(to_fetch, worker):
+            results.extend(group)
     return results
 
 
@@ -888,32 +1587,88 @@ def npm_spec(spec: str) -> tuple[str, str]:
     return name, wanted
 
 
+def fetch_npm_packument(name: str, fetch: Fetch | None = None) -> dict:
+    """Fetch an npm package's packument JSON from registry.npmjs.org."""
+    if not _NPM_NAME.fullmatch(name):
+        raise FetchError(f"not a plain npm package name: {name}")
+    fetch = fetch or fetch_url
+    quoted = urllib.parse.quote(name, safe="@")
+    raw = fetch(f"https://registry.npmjs.org/{quoted}", MAX_INDEX_BYTES)
+    try:
+        doc = json.loads(raw)
+    except (ValueError, RecursionError) as exc:
+        raise FetchError(f"unexpected npm registry response: {exc}") from exc
+    if not isinstance(doc, dict):
+        raise FetchError("unexpected npm registry response")
+    return doc
+
+
+def _read_npm_manifest_from_tarball_bytes(data: bytes) -> tuple[dict | None, str]:
+    """Read the tarball's package.json as npm unpacks it: normalized path, last copy wins."""
+    found: tuple[dict | None, str] = (None, "package/package.json")
+    try:
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tf:
+            for info in tf:
+                if not info.isfile():
+                    continue
+                norm = posixpath.normpath(info.name.replace("\\", "/")).lstrip("/")
+                parts = norm.split("/")
+                if len(parts) == 2 and parts[1] == "package.json":
+                    fh = tf.extractfile(info)
+                    if fh is None:
+                        found = (None, norm)
+                        continue
+                    raw = fh.read(npm.MAX_MANIFEST_BYTES + 1)
+                    if len(raw) > npm.MAX_MANIFEST_BYTES:
+                        found = (None, norm)
+                        continue
+                    parsed, _ = npm._load(raw)
+                    found = (parsed, norm)
+    except (tarfile.TarError, OSError, EOFError):
+        return None, "package/package.json"
+    return found
+
+
 def scan_npm_release(
     name: str,
     wanted: str,
     fetch: Fetch | None = None,
     cache_dir: Path | None = None,
     known_malware: KnownMalware | None = None,
+    version_doc: dict | None = None,
 ) -> tuple[str, Result]:
     """The version of an npm package at an exact version or a dist-tag, and the scan
     of its registry tarball, checked against the registry's dist.integrity (sha512)
     before it is read, as a lockfile's tarballs are. dist.shasum (sha1) is used only
     when there is no integrity at all: an integrity with no sha512 is not checked.
 
+    Also detects manifest confusion (BKT-NPM-META-002) against the verified tarball bytes.
     FetchError when the registry document cannot be read or has no such version.
     """
     fetch = fetch or fetch_url
-    raw = fetch(f"https://registry.npmjs.org/{urllib.parse.quote(name, safe='@')}", MAX_INDEX_BYTES)
-    try:
-        document = json.loads(raw)
-        versions, tags = document["versions"], document.get("dist-tags") or {}
-        version = wanted if _NPM_EXACT.fullmatch(wanted) else tags.get(wanted)
-        if not isinstance(version, str) or version not in versions:
-            raise FetchError(f"no version {wanted} of {name} on the registry")
-        dist = versions[version]["dist"]
-        url, integrity, shasum = dist.get("tarball"), dist.get("integrity"), dist.get("shasum")
-    except (ValueError, KeyError, TypeError, AttributeError, RecursionError) as exc:
-        raise FetchError(f"unexpected registry response: {type(exc).__name__}") from exc
+    if version_doc is None:
+        raw = fetch(
+            f"https://registry.npmjs.org/{urllib.parse.quote(name, safe='@')}", MAX_INDEX_BYTES
+        )
+        try:
+            document = json.loads(raw)
+            versions, tags = document["versions"], document.get("dist-tags") or {}
+            version = wanted if _NPM_EXACT.fullmatch(wanted) else tags.get(wanted)
+            if not isinstance(version, str) or version not in versions:
+                raise FetchError(f"no version {wanted} of {name} on the registry")
+            doc = versions[version]
+            dist = doc["dist"]
+            url, integrity, shasum = dist.get("tarball"), dist.get("integrity"), dist.get("shasum")
+        except (ValueError, KeyError, TypeError, AttributeError, RecursionError) as exc:
+            raise FetchError(f"unexpected registry response: {type(exc).__name__}") from exc
+    else:
+        version = wanted
+        doc = version_doc
+        try:
+            dist = doc["dist"]
+            url, integrity, shasum = dist.get("tarball"), dist.get("integrity"), dist.get("shasum")
+        except (KeyError, TypeError, AttributeError) as exc:
+            raise FetchError(f"unexpected registry response: {type(exc).__name__}") from exc
     sha, algorithm = _sha512_of(integrity), "sha512"
     if integrity is None and isinstance(shasum, str) and _SHA1.fullmatch(shasum):
         sha, algorithm = shasum, "sha1"
@@ -929,9 +1684,37 @@ def scan_npm_release(
     with tempfile.TemporaryDirectory(prefix="buckthorn-") as tmp:
         label = f"{name}-{version}.tgz"
         cache = cache_dir or Path(tmp)
-        scanned = _fetch_and_scan(fetched[2], sha, str(url), fetch, cache, algorithm, label)
-        (result,) = with_known([scanned[0]], known)
+        result, data = _fetch_and_scan(fetched[2], sha, str(url), fetch, cache, algorithm, label)
+        if data is not None and not any(
+            f.rule_id in ("BKT-LOCK-001", "BKT-LOCK-002") for f in result.findings
+        ):
+            tar_manifest, manifest_path = _read_npm_manifest_from_tarball_bytes(data)
+            if tar_manifest is not None:
+                result.findings.extend(
+                    npm.check_manifest_confusion(doc, tar_manifest, manifest_path)
+                )
+        (result,) = with_known([result], known)
         return version, result
+
+
+def scan_nuget_release(
+    package_id: str, version: str, fetch: Fetch | None = None, cache_dir: Path | None = None
+) -> Result:
+    """Fetch a NuGet package from api.nuget.org and scan it."""
+    normalized = _nuget_version(version)
+    if not (_NUGET_ID.fullmatch(package_id) and len(package_id) <= 100 and normalized):
+        raise FetchError(f"not a plain NuGet id and exact version: {package_id} {version}")
+    fetch = fetch or fetch_url
+    label = f"{package_id}.{normalized}.nupkg"
+    filename = label.lower()
+    url = f"{_NUGET_FLAT}/{package_id.lower()}/{normalized.lower()}/{filename}"
+    body = fetch(url, MAX_DOWNLOAD_BYTES)
+    sha256 = hashlib.sha256(body).hexdigest()
+    with tempfile.TemporaryDirectory(prefix="buckthorn-") as tmp:
+        cache = cache_dir or Path(tmp)
+        target = cache / sha256 / filename
+        _store(target, body)
+        return Result(label, sha256, scan_artifact(target, body))
 
 
 def _bundled_in(
@@ -1004,6 +1787,30 @@ def _manifest_release(raw: bytes) -> tuple[str, str]:
 
 
 _NPM_NAME = re.compile(r"^(@[a-z0-9][a-z0-9._~-]*/)?[a-z0-9][a-z0-9._~-]*$", re.IGNORECASE)
+NPM_NAME = _NPM_NAME
+
+
+def npm_platform() -> tuple[str | None, str | None]:
+    """This machine as npm names it (process.platform, process.arch); None if unknown."""
+    return _npm_platform()
+
+
+def npm_allows(values: object, here: str | None) -> bool:
+    """Whether an npm os or cpu list allows this platform."""
+    return _npm_allows(values, here)
+
+
+def split_npm_spec(raw: str) -> tuple[str, str]:
+    """Split name@version or @scope/name@version into (name, version_or_empty)."""
+    text = raw.strip()
+    if text.startswith("@"):
+        scope_end = text.find("/")
+        at = text.find("@", scope_end + 1) if scope_end >= 0 else -1
+    else:
+        at = text.find("@")
+    if at >= 0:
+        return text[:at], text[at + 1 :].strip()
+    return text, ""
 
 
 def _npm_tarball(url: object) -> tuple[str, str, str] | None:
@@ -1091,48 +1898,30 @@ def _check_nuget(
     else:
         pins, results = _packages_config_pins(data)
     seen: set[tuple[str, str, str | None]] = set()  # ids and versions in any case
+    to_fetch: list[tuple[str, str, str | None]] = []
+    for package_id, version, sha512 in pins:
+        key = (package_id.lower(), (_nuget_version(version) or version).lower(), sha512)
+        if key in seen:
+            continue  # the same package in another target framework
+        seen.add(key)
+        normalized = _nuget_version(version)
+        if not (_NUGET_ID.fullmatch(package_id) and len(package_id) <= 100 and normalized):
+            label = f"{package_id[:100]} {version[:64]}"
+            results.append(_gap(label, "", "not a plain NuGet id and exact version"))
+            continue
+        if sha512 == "":
+            label = f"{package_id}.{normalized}.nupkg"
+            message = "no sha512 contentHash, so the package cannot be checked"
+            results.append(_gap(label, "", message))
+            continue
+        to_fetch.append((package_id, version, sha512))
     with tempfile.TemporaryDirectory(prefix="buckthorn-") as tmp:
         cache = cache_dir or Path(tmp)
-        for package_id, version, sha512 in pins:
-            key = (package_id.lower(), (_nuget_version(version) or version).lower(), sha512)
-            if key in seen:
-                continue  # the same package in another target framework
-            seen.add(key)
-            normalized = _nuget_version(version)
-            # fullmatch: $ in a pattern also matches before a final newline.
-            if not (_NUGET_ID.fullmatch(package_id) and len(package_id) <= 100 and normalized):
-                label = f"{package_id[:100]} {version[:64]}"
-                results.append(_gap(label, "", "not a plain NuGet id and exact version"))
-                continue
-            label = f"{package_id}.{normalized}.nupkg"
-            if sha512 == "":
-                message = "no sha512 contentHash, so the package cannot be checked"
-                results.append(_gap(label, "", message))
-                continue
-            filename = label.lower()
-            url = f"{_NUGET_FLAT}/{package_id.lower()}/{normalized.lower()}/{filename}"
-            progress(label)
-            if sha512 is not None:
-                result = _fetch_and_scan(filename, sha512, url, fetch, cache, "nuget", label)[0]
-                results.append(result)
-                continue
-            try:
-                body = fetch(url, MAX_DOWNLOAD_BYTES)
-            except FetchError as exc:
-                results.append(_gap(label, "", f"could not fetch: {exc}"))
-                continue
-            sha256 = hashlib.sha256(body).hexdigest()
-            target = cache / sha256 / filename
-            try:
-                _store(target, body)
-            except FetchError as exc:
-                results.append(_gap(label, sha256, str(exc)))
-                continue
-            message = "packages.config pins no hash: this is what nuget.org serves now"
-            note = Finding("BKT-LOCK-004", message, Severity.INFO, url)
-            findings = scan_artifact(target, body)
-            del body  # not held while the next package downloads
-            results.append(Result(label, sha256, [*findings, note]))
+
+        def worker(item: tuple[str, str, str | None]) -> Result:
+            return _scan_nuget_pin(*item, fetch, cache, progress)
+
+        results.extend(_run_parallel(to_fetch, worker))
     return results
 
 
@@ -1432,20 +2221,110 @@ class _PyPIOnlyRedirects(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def fetch_url(url: str, max_bytes: int) -> bytes:
-    """GET an https URL on PyPI, the npm registry or nuget.org, up to max_bytes.
-    FetchError otherwise."""
-    if not allowed_url(url, _ALLOWED_HOSTS | _NPM_HOSTS | _NUGET_HOSTS):
-        raise FetchError(f"{url} is not on PyPI, the npm registry or nuget.org")
-    opener = urllib.request.build_opener(_PyPIOnlyRedirects)
+_TLS_POOL = threading.local()
+_SSL_CONTEXT = ssl.create_default_context()
+_DEFAULT_BUILD_OPENER = urllib.request.build_opener
+
+
+def _conn_pool() -> dict[str, http.client.HTTPSConnection]:
+    pool = getattr(_TLS_POOL, "conns", None)
+    if pool is None:
+        pool = {}
+        _TLS_POOL.conns = pool
+    return pool
+
+
+def _request_headers(url: str) -> dict[str, str]:
     headers = {"User-Agent": "buckthorn"}
     parts = urllib.parse.urlparse(url)
     if parts.hostname in _NPM_HOSTS and "/-/" not in parts.path:
         # The abbreviated package document (dist-tags, versions, dist), so a package
         # with thousands of versions stays under max_bytes.
         headers["Accept"] = "application/vnd.npm.install-v1+json; q=1.0, application/json; q=0.8"
+    return headers
+
+
+def _fetch_keepalive(url: str, max_bytes: int) -> bytes:
+    """GET via a thread-local HTTPS keep-alive connection with strict host/redirect checks."""
+    pool = _conn_pool()
+    current = url
+    for _ in range(_MAX_REDIRECTS + 1):
+        if not allowed_url(current, _ALL_HOSTS):
+            raise FetchError(f"redirect to {current} refused")
+        parts = urllib.parse.urlparse(current)
+        host = parts.hostname or ""
+        target = parts.path or "/"
+        if parts.query:
+            target = f"{target}?{parts.query}"
+        headers = _request_headers(current)
+        response = None
+        for attempt in range(2):
+            conn = pool.get(host)
+            if conn is None:
+                conn = http.client.HTTPSConnection(host, 443, timeout=60, context=_SSL_CONTEXT)
+                pool[host] = conn
+            try:
+                conn.request("GET", target, headers=headers)
+                response = conn.getresponse()
+                break
+            except (http.client.RemoteDisconnected, ConnectionResetError, BrokenPipeError):
+                pool.pop(host, None)
+                conn.close()
+                if attempt == 1:
+                    raise
+            except (http.client.HTTPException, OSError, ValueError) as exc:
+                pool.pop(host, None)
+                conn.close()
+                raise FetchError(str(exc)) from exc
+        if response is None:
+            raise FetchError("no HTTP response")
+        status = response.status
+        if status in (301, 302, 303, 307, 308):
+            location = response.getheader("Location")
+            try:
+                response.read(4096)  # drain small redirect body so connection stays reusable
+            except (http.client.HTTPException, OSError):
+                pool.pop(host, None)
+                conn.close()
+                raise
+            if not response.isclosed():
+                pool.pop(host, None)
+                conn.close()
+            if not location:
+                raise FetchError(f"HTTP {status} with no Location header")
+            current = urllib.parse.urljoin(current, location)
+            continue
+        if status >= 400:
+            pool.pop(host, None)
+            conn.close()
+            raise FetchError(f"HTTP Error {status}: {response.reason}")
+        try:
+            data = response.read(max_bytes + 1)
+        except (http.client.HTTPException, OSError, ValueError) as exc:
+            pool.pop(host, None)
+            conn.close()
+            raise FetchError(str(exc)) from exc
+        if len(data) > max_bytes:
+            pool.pop(host, None)
+            conn.close()
+            raise FetchError(f"larger than {max_bytes} bytes")
+        return data
+    raise FetchError("too many redirects")
+
+
+def fetch_url(url: str, max_bytes: int) -> bytes:
+    """GET an https URL on PyPI, the npm registry or nuget.org, up to max_bytes.
+    FetchError otherwise."""
+    if not allowed_url(url, _ALL_HOSTS):
+        raise FetchError(f"{url} is not on PyPI, the npm registry or nuget.org")
+    if not urllib.request.getproxies() and urllib.request.build_opener is _DEFAULT_BUILD_OPENER:
+        try:
+            return _fetch_keepalive(url, max_bytes)
+        except (http.client.HTTPException, OSError, ValueError) as exc:
+            raise FetchError(str(exc)) from exc
+    opener = urllib.request.build_opener(_PyPIOnlyRedirects)
     # S310: https and the host were checked above, and redirects are checked too.
-    request = urllib.request.Request(url, headers=headers)  # noqa: S310
+    request = urllib.request.Request(url, headers=_request_headers(url))  # noqa: S310
     try:
         with opener.open(request, timeout=60) as response:  # noqa: S310
             data = response.read(max_bytes + 1)

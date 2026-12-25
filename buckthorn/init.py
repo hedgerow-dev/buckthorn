@@ -36,9 +36,9 @@ HOLD = """          # Hold back releases under 7 days old: most malware is repor
 """
 PRECOMMIT = Path(".pre-commit-config.yaml")
 
-# What the released Action reads. NuGet lockfiles are checked on main but not
-# by RELEASE, so they are reported as skipped, with the others it never reads.
-_SUPPORTED = ("uv.lock", "poetry.lock", *lock.NPM_LOCKFILES)
+# What the released Action reads. NuGet, Yarn and pnpm lockfiles are reported
+# as skipped until RELEASE supports them.
+_SUPPORTED = ("uv.lock", "poetry.lock", "package-lock.json", "npm-shrinkwrap.json")
 _REQUIREMENTS = re.compile(r"requirements[^/]*\.txt")
 _UNSUPPORTED = (
     *lock.NUGET_LOCKFILES,

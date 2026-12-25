@@ -2,6 +2,35 @@
 
 ## Unreleased
 
+- `check` reads `yarn.lock` (v1; Yarn Berry fails closed) and `pnpm-lock.yaml`
+  (v6/v9, stdlib parser, off-platform `os`/`cpu` skipped unless `--all-files`).
+- `check` fetches lockfile artifacts in parallel (up to 8 workers) over
+  thread-local HTTPS keep-alive connections with redirect validation and proxy
+  fallback.
+- `check` supports npm MCP servers (`npx`, `bunx`, `pnpx`, `npm exec`,
+  `pnpm dlx`, `yarn dlx`) in `.mcp.json`, including semver dependency closure
+  and manifest confusion detection (`BKT-NPM-META-002`).
+- `diff` supports npm (`npm:pkg@ver`, `@scope/pkg@ver`) and NuGet
+  (`nuget:Id==ver`) specs, plus lockfile diff mode (`buckthorn diff OLD_LOCK
+  NEW_LOCK`) skipping unchanged pins with zero fetches. `action.yml` adds an
+  optional `base-lockfile` input.
+- `buckthorn mcp` adds `ecosystem` on `check_release`, plus `diff_releases` and
+  `check_hf_repo`.
+- `env` scans installed VS Code, Cursor and Windsurf extensions folders in
+  place (symlinks refused, archive limits enforced).
+- Allowlists accept optional `ecosystem` on `allow` entries and a separate
+  `acknowledge_unverified` list pinned to `rule`, `package`, `version`, exact
+  64-hex `sha256` and `reason`. Receipts still keep raw `coverage_gaps`.
+- Added `--call-time` flag (in addition to `BUCKTHORN_CALL_TIME=1`).
+- Ported VSIX zero-noise detections to Python and npm: invisible character
+  runs (`BKT-HIDE-005`, `BKT-NPM-HIDE-003`), `javascript-obfuscator` output
+  (`BKT-NPM-HIDE-004`), raw public IP URLs (`BKT-EXFIL-003`) and drop/paste/tunnel
+  hosts (`BKT-EXFIL-004`). Added `line_hashes` to npm findings for `diff`.
+- Precision and speed fixes: `socket.getsockname()` is no longer network
+  access; credential path deny-list checks in Python and JS arrays/Sets no
+  longer false-flag; unescaped webpack `eval('require')` is no longer
+  `BKT-NPM-HIDE-001`; `addEventListener` only follows load events; clean npm
+  tarballs are no longer decompressed multiple times.
 - Release-age hold: `--min-age 7d` on `guard` and `check` (or
   `BUCKTHORN_MIN_AGE`, or the Action's `min-age` input) holds back a PyPI or
   npm release published less than that long ago (`BKT-LOCK-005`, not

@@ -242,6 +242,7 @@ code and in sdist package modules.
 | BKT-HIDE-002 | low | A long, high-entropy base64 or hex literal passed to a decoder. |
 | BKT-HIDE-003 | medium | A `.pyc` with no `.py` beside it: a module whose code cannot be read. |
 | BKT-HIDE-004 | high | A `__pycache__` `.pyc` that is hash-based with source checking off: Python runs it instead of the `.py` beside it, so the readable source can be a decoy. |
+| BKT-HIDE-005 | high | A Python file that runs at install or import holds 16 or more characters in a row no editor shows (variation selectors, tag characters, zero-width marks), as GlassWorm hid its payload. |
 
 ## Shipped exfiltration channels
 
@@ -268,6 +269,8 @@ finding names the kind of channel and the lines.
 |---|---|---|
 | BKT-EXFIL-001 | medium | A Discord webhook URL with its id and token: `discord.com` or `discordapp.com` in any case (so `canary.` and `ptb.` hosts too), `/api/webhooks/` or `/api/vN/webhooks/`, a 17 to 20 digit id and a 60 to 80 character token. |
 | BKT-EXFIL-002 | medium | A Telegram bot token: an 8 to 10 digit bot id, a colon and a 35 character secret starting `AA`, alone or after `bot` in a URL. Real tokens have that shape; the docs example (`123456:ABC-DEF...`) does not. |
+| BKT-EXFIL-003 | medium | A URL at a public IPv4 address (loopback, private, link-local and common public DNS resolvers excluded). |
+| BKT-EXFIL-004 | medium | A URL at a known file-drop, paste or tunnel host (catbox.moe, pastebin.com, paste.ee, hastebin.com, transfer.sh, 0x0.st, temp.sh, gofile.io, file.io, bashupload.com, ngrok, webhook.site, pipedream.net, requestbin.net). |
 
 Not caught: a channel assembled at run time (`"disc" + "ord.com"`, a format
 string, a list joined), base64 inside a longer string, other encodings (XOR,
@@ -279,7 +282,7 @@ flagged as well.
 
 ## Code that runs when called
 
-Off by default; on with `BUCKTHORN_CALL_TIME=1`. Much malware does its work
+Off by default; on with `--call-time` or `BUCKTHORN_CALL_TIME=1`. Much malware does its work
 in a function the user calls, or in a script, so nothing runs at install or
 import. Reading that code the same way flags most normal packages too: in a
 function, a network call, a subprocess or a file write is everyday library
@@ -371,11 +374,12 @@ no code: meson's test cases (vendored in numpy) ship empty
 
 `buckthorn check` fetches pinned artifacts from PyPI and checks each one's
 sha256 before reading a byte of it. For `package-lock.json` and
-`npm-shrinkwrap.json` (version 2 or 3) it fetches each tarball from
-registry.npmjs.org (by name and version when an entry has no `resolved`
-URL) and checks its sha512 `integrity` the same way; a package
-whose `os` or `cpu` field rules out this machine is skipped like another
-platform's wheel. Lockfiles list every platform's wheels,
+`npm-shrinkwrap.json` (version 2 or 3), `yarn.lock` (v1; Yarn Berry fails
+closed as `BKT-LOCK-002`), and `pnpm-lock.yaml` (v6 or v9, stdlib parser), it
+fetches each tarball from registry.npmjs.org (by name and version when an entry
+has no `resolved` URL) and checks its sha512 `integrity` the same way; a
+package whose `os` or `cpu` field rules out this machine is skipped like
+another platform's wheel. Lockfiles list every platform's wheels,
 so by default only the file this machine would install is checked for each
 package (the best-matching wheel, else the sdist). `--all-files` checks every
 pinned file.
@@ -645,6 +649,7 @@ CI still runs them, and approving one is the decision these findings are for.
 | BKT-NPM-INSTALL-001 | high | A `preinstall`, `install` or `postinstall` command, or a gyp command (below), fetches: it holds `curl`, `wget`, PowerShell download commands or a URL (as for `BKT-INSTALL-001`), itself or in a script it runs with `npm run`. Or the JavaScript it runs uses the network (below). |
 | BKT-NPM-BIN-001 | high | A `bin` command (or a file under `directories.bin`) named `node`, `npm`, `npx`, `git`, `ssh` or `sh`, in any case and after npm keeps only the base name, unless the package is that tool (`npm` also ships `npx`). A string `bin` is named after the package. |
 | BKT-NPM-META-001 | medium | `package.json` is missing or unreadable, or its `name` and `version` do not give the file name. The registry names `@scope/pkg` 1.0.0 `pkg-1.0.0.tgz` and `npm pack` names it `scope-pkg-1.0.0.tgz`; both match. |
+| BKT-NPM-META-002 | high | The registry manifest and the tarball's `package.json` disagree on `preinstall`, `install` or `postinstall` scripts ("manifest confusion"). Network modes only. |
 
 `BKT-EXFIL-001` and `BKT-EXFIL-002` are read from every key and string value
 in `package.json`, as above, and from the JavaScript read (below). Not
@@ -812,6 +817,8 @@ code runs.
 |---|---|---|
 | BKT-NPM-HIDE-001 | high | `eval`, `Function`, `vm` or `require` of decoded data: `atob`, `Buffer.from`, `String.fromCharCode`, `fromCodePoint`, `unescape`, `decodeURIComponent`, a decipher, `zlib` inflate or gunzip, a reversed string, XOR, or a name bound once to one of these (`const s = atob(x); eval(s)`). Or `eval`, `Function` or `vm` of a string spelt with `\x`, `\u` or octal escapes, or of the name `eval`, `Function` or `require` itself (`eval('eval')`). Or `eval` reached through the global object with code named at run time (`globalThis.eval(s)`); `(0, eval)(s)` is ordinary global eval and is read as `eval`. Or the global object indexed by a name built at run time (`globalThis['ev' + 'al']`, `global[atob(x)]`; a plain variable or a `Symbol` is not enough) or by the name `eval`, `Function`, `require` or `process` (`global['eval']`). Or a module required by a name split into pieces (`require('child_' + 'process')`). |
 | BKT-NPM-HIDE-002 | low | A long, high-entropy base64 or hex literal (strings joined with `+` count as one) handed to a decoder: `atob`, `Buffer.from` with `base64`, `base64url` or `hex`, and the rest above. The same test as `BKT-HIDE-002`. |
+| BKT-NPM-HIDE-003 | high | A JavaScript file that runs at install or load holds 16 or more characters in a row no editor shows (variation selectors, tag characters, zero-width marks). |
+| BKT-NPM-HIDE-004 | medium | A JavaScript file anywhere in the package is `javascript-obfuscator` output (10 or more distinct `_0x` hex names). |
 
 A string written out and handed to `eval` (`Function('return this')`,
 `(0, eval)('this')`) is read as code, and what it does is reported in place.
@@ -968,7 +975,7 @@ npm (`BKT-NPM-HIDE-*`, `BKT-EXFIL-*`).
 | BKT-VSX-ACTIVATE-005 | high | Passes a start-up location to a call at activation. |
 | BKT-VSX-ACTIVATE-006 | info | Reads the whole environment at activation. |
 | BKT-VSX-ACTIVATE-008 | critical | Reads credentials or the whole environment **and** uses the network at activation, in one file. |
-| BKT-VSX-SCRIPT-001 | medium | A `vscode:uninstall` script, which runs when the extension is removed. Its file is read whole: `BKT-VSX-UNINSTALL-001` to `-008` mean the same as the `ACTIVATE` rules, at uninstall. Other scripts (`vscode:prepublish`, `postinstall`) never run on a user's machine. |
+| BKT-VSX-SCRIPT-001 | medium | A `vscode:uninstall` script, which runs when the extension is removed. Its file is read whole with the rules below (`BKT-VSX-UNINSTALL-001`, `BKT-VSX-UNINSTALL-002`, `BKT-VSX-UNINSTALL-003`, `BKT-VSX-UNINSTALL-004`, `BKT-VSX-UNINSTALL-005`, `BKT-VSX-UNINSTALL-006`, `BKT-VSX-UNINSTALL-008`), which mean the same as the `ACTIVATE` rules at uninstall. Other scripts (`vscode:prepublish`, `postinstall`) never run on a user's machine. |
 | BKT-VSX-HIDE-001 | high | A file that runs holds 16 or more characters in a row that no editor shows: variation selectors, tag characters, zero-width marks. GlassWorm hid its payload this way. An emoji uses one or two. |
 | BKT-VSX-HIDE-002 | medium | A JavaScript file anywhere in the extension is `javascript-obfuscator` output: 10 or more distinct names of the form `_0x` and 4 to 6 hex digits, which no minifier writes. Any file counts, since a command or a view can run it. |
 | BKT-VSX-RUN-001 | medium | An extension that otherwise only contributes themes, icons, grammars, languages or snippets ships a script a shell runs (`.bat`, `.cmd`, `.ps1`, `.vbs`, `.sh`) and its JavaScript names that file, so it can run it. A theme needs no script. Info for any other extension: language tools run their own scripts. The script itself is not read. |

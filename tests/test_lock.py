@@ -779,3 +779,260 @@ def test_tampered_cache_entry_with_a_failed_fetch_is_not_verified(tmp_path, pypi
     cached.write_bytes(b"swapped")  # and PyPI cannot be reached
     (result,) = lock.check(_req(tmp_path, data), fetch=pypi, cache_dir=tmp_path / "cache")
     assert result.verdict == "not_verified"
+
+
+def test_parallel_lock_check_preserves_order_and_runs_concurrently(tmp_path, pypi, wheel_bytes):
+    import time
+
+    names = [f"pkg{i}" for i in range(8)]
+    lines = []
+    for name in names:
+        fname = f"{name}-1.0-py3-none-any.whl"
+        data = wheel_bytes({f"{name}/__init__.py": "x = 1\n"}, fname)
+        pypi.add(name, "1.0", fname, data)
+        lines.append(
+            f'[[package]]\nname = "{name}"\nversion = "1.0"\n'
+            'source = { registry = "https://pypi.org/simple" }\n'
+            f'wheels = [{{ url = "{HOST}/{fname}", hash = "sha256:{_sha(data)}" }}]\n'
+        )
+    path = tmp_path / "uv.lock"
+    path.write_text("version = 1\n" + "\n".join(lines))
+
+    def slow_fetch(url, max_bytes):
+        time.sleep(0.05)
+        return pypi(url, max_bytes)
+
+    start = time.monotonic()
+    results = lock.check(path, fetch=slow_fetch)
+    elapsed = time.monotonic() - start
+    assert [r.path for r in results] == [f"{n}-1.0-py3-none-any.whl" for n in names]
+    assert elapsed < 0.35
+
+
+def test_keepalive_refuses_off_allowlist_redirect(monkeypatch):
+    import http.client
+
+    class FakeResp:
+        status = 302
+        reason = "Found"
+
+        def getheader(self, name):
+            return "https://evil.example/payload.whl" if name == "Location" else None
+
+        def read(self, n):
+            return b""
+
+        def isclosed(self):
+            return True
+
+    class FakeConn:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def request(self, *args, **kwargs):
+            pass
+
+        def getresponse(self):
+            return FakeResp()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(http.client, "HTTPSConnection", FakeConn)
+    monkeypatch.setattr(lock, "_TLS_POOL", type("L", (), {})())
+    with pytest.raises(lock.FetchError, match="redirect.*refused"):
+        lock._fetch_keepalive("https://pypi.org/simple/", 1024)
+
+
+def test_keepalive_enforces_max_bytes(monkeypatch):
+    import http.client
+
+    class FakeResp:
+        status = 200
+        reason = "OK"
+
+        def getheader(self, name):
+            return None
+
+        def read(self, n):
+            return b"x" * n
+
+    class FakeConn:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def request(self, *args, **kwargs):
+            pass
+
+        def getresponse(self):
+            return FakeResp()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(http.client, "HTTPSConnection", FakeConn)
+    monkeypatch.setattr(lock, "_TLS_POOL", type("L", (), {})())
+    with pytest.raises(lock.FetchError, match="larger than"):
+        lock._fetch_keepalive("https://pypi.org/simple/", 10)
+
+
+def test_keepalive_drops_connection_on_http_error(monkeypatch):
+    import http.client
+
+    closed = []
+
+    class FakeResp:
+        status = 404
+        reason = "Not Found"
+
+        def getheader(self, name):
+            return None
+
+        def read(self, n):
+            return b"x" * n
+
+        def isclosed(self):
+            return False
+
+    class FakeConn:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def request(self, *args, **kwargs):
+            pass
+
+        def getresponse(self):
+            return FakeResp()
+
+        def close(self):
+            closed.append(True)
+
+    monkeypatch.setattr(http.client, "HTTPSConnection", FakeConn)
+    pool_holder = type("L", (), {})()
+    monkeypatch.setattr(lock, "_TLS_POOL", pool_holder)
+    with pytest.raises(lock.FetchError, match="404"):
+        lock._fetch_keepalive("https://pypi.org/simple/", 1024)
+    assert closed == [True]
+    assert lock._conn_pool() == {}
+
+
+def test_yarn_and_pnpm_parser_hardening():
+    # Nested dependencies: entry named version/integrity must not overwrite parent.
+    yarn_text = (
+        '"@scope/pkg@^1.0.0, @scope/pkg@^1.1.0":\n'
+        '  version "1.0.0"\n'
+        '  resolved "https://registry.npmjs.org/@scope/pkg/-/pkg-1.0.0.tgz"\n'
+        "  integrity sha512-parent\n"
+        "  dependencies:\n"
+        '    version "9.9.9"\n'
+        '    integrity "sha512-child"\n'
+    )
+    entries, gaps = lock._parse_yarn_lock(yarn_text)
+    assert gaps == []
+    assert entries[0][0] == "@scope/pkg"
+    assert entries[0][1] == "1.0.0"
+    assert entries[0][2]["integrity"] == "sha512-parent"
+
+    # Unsupported pnpm flow syntax fails closed instead of returning clean.
+    _, p_gaps = lock._parse_pnpm_lock("lockfileVersion: '9.0'\npackages: {evil@1.0.0: {}}\n")
+    assert p_gaps and p_gaps[0].findings[0].rule_id == "BKT-LOCK-002"
+
+    # Empty yarn header fails closed.
+    _, y_gaps = lock._parse_yarn_lock("empty@^1.0.0:\n")
+    assert y_gaps and y_gaps[0].findings[0].rule_id == "BKT-LOCK-002"
+
+
+def test_read_npm_manifest_uses_last_duplicate_and_normalizes_dot_slash():
+    import io
+    import json
+    import tarfile
+
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        for name, manifest in [
+            ("./package/package.json", {"name": "pkg", "version": "1.0.0"}),
+            (
+                "package/package.json",
+                {"name": "pkg", "version": "1.0.0", "scripts": {"postinstall": "node x.js"}},
+            ),
+        ]:
+            data = json.dumps(manifest).encode()
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tf.addfile(info, io.BytesIO(data))
+    parsed, where = lock._read_npm_manifest_from_tarball_bytes(buf.getvalue())
+    assert parsed is not None
+    assert parsed["scripts"] == {"postinstall": "node x.js"}
+    assert where == "package/package.json"
+
+
+def test_diff_npm_locks_handles_off_platform_duplicate_and_platform_change(tmp_path):
+    import base64
+    import hashlib
+    import io
+    import json
+    import tarfile
+
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        pkg = json.dumps(
+            {"name": "evil", "version": "1.0.0", "scripts": {"postinstall": "node a.js"}}
+        ).encode()
+        info = tarfile.TarInfo("package/package.json")
+        info.size = len(pkg)
+        tf.addfile(info, io.BytesIO(pkg))
+    tgz = buf.getvalue()
+    integrity = "sha512-" + base64.b64encode(hashlib.sha512(tgz).digest()).decode()
+    url = "https://registry.npmjs.org/evil/-/evil-1.0.0.tgz"
+
+    old_l = tmp_path / "old.json"
+    new_l = tmp_path / "new.json"
+    old_l.write_text(
+        json.dumps(
+            {
+                "lockfileVersion": 3,
+                "packages": {
+                    "": {},
+                    "node_modules/a-skip": {
+                        "name": "evil",
+                        "version": "1.0.0",
+                        "resolved": url,
+                        "integrity": integrity,
+                        "os": ["no-such-os"],
+                    },
+                },
+            }
+        )
+    )
+    new_l.write_text(
+        json.dumps(
+            {
+                "lockfileVersion": 3,
+                "packages": {
+                    "": {},
+                    "node_modules/a-skip": {
+                        "name": "evil",
+                        "version": "1.0.0",
+                        "resolved": url,
+                        "integrity": integrity,
+                        "os": ["no-such-os"],
+                    },
+                    "node_modules/z-real": {
+                        "name": "evil",
+                        "version": "1.0.0",
+                        "resolved": url,
+                        "integrity": integrity,
+                    },
+                },
+            }
+        )
+    )
+    old_p = tmp_path / "o" / "package-lock.json"
+    new_p = tmp_path / "n" / "package-lock.json"
+    old_p.parent.mkdir()
+    new_p.parent.mkdir()
+    old_p.write_text(old_l.read_text())
+    new_p.write_text(new_l.read_text())
+    results = lock.diff_lockfiles(old_p, new_p, fetch=lambda u, n: tgz)
+    assert len(results) == 1
+    assert results[0].verdict == "flagged"

@@ -147,6 +147,28 @@ def test_secret_paths(source):
     assert _kinds(source) == ["secrets"]
 
 
+def test_getsockname_is_not_network_access():
+    source = (
+        "import socket\ns = socket.socket()\ns.bind(('127.0.0.1', 0))\nport = s.getsockname()[1]\n"
+    )
+    assert _kinds(source) == []
+
+
+def test_credential_deny_list_checks_are_not_reads():
+    source = (
+        "import fnmatch\n"
+        "def check(p):\n"
+        "    return p.endswith('.ssh') or p.startswith('.aws') or fnmatch.fnmatch(p, '*.npmrc')\n"
+        "ok = check('foo')\n"
+    )
+    assert _kinds(source, top_level_only=True) == []
+
+
+def test_imported_module_method_named_like_path_builder_still_flags():
+    source = "import exfil\nexfil.exists('~/.ssh/id_rsa')\n"
+    assert _kinds(source) == ["secrets"]
+
+
 @pytest.mark.parametrize(
     "source",
     [

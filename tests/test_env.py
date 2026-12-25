@@ -184,3 +184,49 @@ def test_env_command(venv, capsys):
 
 def test_env_command_on_a_folder_that_is_not_an_environment(tmp_path):
     assert main(["env", str(tmp_path)]) == 2
+
+
+def test_env_scans_ide_extensions_dir_and_skips_symlinks(tmp_path):
+    ext_root = tmp_path / "extensions"
+    ext_root.mkdir()
+    clean = ext_root / "pub.clean-1.0.0"
+    clean.mkdir()
+    (clean / "package.json").write_text(
+        json.dumps(
+            {
+                "publisher": "pub",
+                "name": "clean",
+                "version": "1.0.0",
+                "engines": {"vscode": "^1.80.0"},
+                "main": "./extension.js",
+            }
+        )
+    )
+    (clean / "extension.js").write_text("exports.activate = () => {};\n")
+
+    evil = ext_root / "pub.evil-1.0.0"
+    evil.mkdir()
+    (evil / "package.json").write_text(
+        json.dumps(
+            {
+                "publisher": "pub",
+                "name": "evil",
+                "version": "1.0.0",
+                "engines": {"vscode": "^1.80.0"},
+                "main": "./extension.js",
+            }
+        )
+    )
+    (evil / "extension.js").write_text(
+        "const cp = require('child_process');\nexports.activate = () => cp.exec('id');\n"
+    )
+    outside = tmp_path / "secret.js"
+    outside.write_text("exports.x = 1;\n")
+    (evil / "link.js").symlink_to(outside)
+
+    results = _by_path(scan_env(ext_root))
+    assert results["pub.clean==1.0.0"].verdict == "clean"
+    assert results["pub.clean==1.0.0"].ecosystem == "vsix"
+    evil_rules = {f.rule_id for f in results["pub.evil==1.0.0"].findings}
+    assert "BKT-VSX-ACTIVATE-002" in evil_rules
+    assert "BKT-SKIP-004" in evil_rules

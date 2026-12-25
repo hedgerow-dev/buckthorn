@@ -30,7 +30,7 @@ from buckthorn.code import (
     channels_in,
 )
 
-_CHANNELS = frozenset({"discord", "telegram"})  # kinds of hit channels_in gives
+_CHANNELS = frozenset({"discord", "telegram", "public_ip", "drop_host"})  # hits from channels_in
 
 MAX_SOURCE_BYTES = 5 * 1024 * 1024  # the same cap as one Python file
 MAX_TOKENS = 2_000_000
@@ -490,6 +490,8 @@ _LOADERS = frozenset({"require", "module.require", "process.mainModule.require",
 # Names that, reached by a computed name or evaluated from their own name,
 # are a way round reading as exec.
 _HIDDEN_NAMES = frozenset({"eval", "Function", "require", "process", "global", "globalThis"})
+# Unescaped literal handed to eval/Function: webpack emits eval('require') as a shim.
+_EXEC_HIDDEN_NAMES = _HIDDEN_NAMES - {"require"}
 # Calls that turn data back into text: atob, Buffer.from(s, 'base64'), ...
 _DECODERS = frozenset(
     {"atob", "Buffer.from", "String.fromCharCode", "String.fromCodePoint", "unescape"}
@@ -506,6 +508,7 @@ _PATH_BUILDERS = frozenset(
     | {f"path.{f}" for f in ("relative", "parse", "format", "isAbsolute")}
     | {f"path.{o}.{f}" for o in ("posix", "win32") for f in ("join", "resolve", "normalize")}
     | {"os.homedir", "fs.existsSync", "fs.exists", "String", "RegExp", "require.resolve"}
+    | {"Set", "Array"}
     | {f"console.{f}" for f in ("log", "warn", "error", "info", "debug")}
     | {".endsWith", ".startsWith", ".includes", ".indexOf", ".test", ".match", ".replace"}
     | {".split", ".concat", ".join", ".resolve"}
@@ -525,6 +528,7 @@ _RUNS_CALLBACK = frozenset(
     # A page's code runs on its own events: DOMContentLoaded, load.
     | {".addEventListener"}
 )
+_LOAD_EVENTS = frozenset({"load", "DOMContentLoaded", "readystatechange"})
 # How bundlers keep each bundled module in a function, run when the bundle
 # requires it: esbuild and rolldown wrap them in a call, webpack keeps a table.
 _BUNDLE_WRAPPERS = frozenset({"__commonJS", "__esm", "__commonJSMin", "__esmMin"})
@@ -1438,6 +1442,11 @@ class _Reader:
                     reach(f, name, scope)
                 dotted = self.dotted(call)
                 if call.method in _RUNS_CALLBACK or any(d in _RUNS_CALLBACK for d in dotted):
+                    if call.method == ".addEventListener":
+                        args = self.arguments(call.open)
+                        event = self.literal(*args[0]) if args else None
+                        if event is None or event[0] not in _LOAD_EVENTS:
+                            continue
                     self._callbacks(call.open, scope, reach)
                 if any(d.rpartition(".")[2] in _BUNDLE_WRAPPERS for d in dotted):
                     self._inside(call.open, self.pairs[call.open], scope, reach)
@@ -1641,7 +1650,7 @@ class _Reader:
         if (literal := self.literal(a, b)) is not None:
             if any(tokens[j].escaped for j in range(a, b + 1)):
                 return "a string spelt with escapes"
-            if literal[0].strip() in _HIDDEN_NAMES:
+            if literal[0].strip() in _EXEC_HIDDEN_NAMES:
                 return f"the name {literal[0].strip()}"
             return None
         # The first decoder call or ^ in the range, found by bisection: nested

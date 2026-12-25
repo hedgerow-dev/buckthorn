@@ -13,11 +13,12 @@ import base64
 import csv
 import hashlib
 import json
+import os
 import posixpath
 from email.parser import HeaderParser
 from pathlib import Path
 
-from buckthorn import scan
+from buckthorn import scan, vsix
 from buckthorn.findings import Finding, Result, Severity
 
 _HEAD_BYTES = 64 * 1024  # enough of a native library for the executable checks
@@ -35,9 +36,144 @@ def find_site_packages(root: Path) -> list[Path]:
     raise ValueError(f"{root}: not a virtualenv or a site-packages folder")
 
 
-def scan_env(root: Path) -> list[Result]:
+def _read_bytes(path: Path, keep: int) -> bytes:
+    """Read up to `keep` bytes from path without hashing."""
+    with path.open("rb") as fh:
+        return fh.read(keep)
+
+
+def _extension_manifest(entry: Path) -> dict | None:
+    """Parsed package.json when entry looks like a VS Code/Cursor extension dir."""
+    manifest = entry / "package.json"
+    if not entry.is_dir() or entry.is_symlink() or not manifest.is_file() or manifest.is_symlink():
+        return None
+    try:
+        raw = _read_bytes(manifest, scan.MAX_SOURCE_BYTES + 1)
+        if len(raw) > scan.MAX_SOURCE_BYTES:
+            return None
+        data = json.loads(raw)
+    except (OSError, ValueError, RecursionError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    engines = data.get("engines")
+    has_vscode = isinstance(engines, dict) and "vscode" in engines
+    if not (has_vscode or isinstance(data.get("publisher"), str)):
+        return None
+    return data
+
+
+def _is_extensions_root(root: Path) -> bool:
+    if (root / "extensions.json").is_file():
+        return True
+    try:
+        return any(_extension_manifest(p) is not None for p in root.iterdir())
+    except OSError:
+        return False
+
+
+def _scan_extensions_dir(root: Path) -> list[Result]:
+    """Scan installed VS Code / Cursor / Windsurf extensions in place."""
     results: list[Result] = []
-    for site in find_site_packages(root):
+    for entry in sorted(root.iterdir()):
+        if entry.is_symlink():
+            # Never follow or inspect a symlinked extension directory.
+            msg = f"{entry.name} is a link and was not followed"
+            finding = Finding("BKT-SKIP-004", msg, Severity.INFO, entry.name)
+            results.append(Result(entry.name, "", [finding], ecosystem="vsix"))
+            continue
+        manifest = _extension_manifest(entry)
+        if manifest is None:
+            continue
+        base = entry.resolve()
+        members: list[tuple[str, bytes]] = []
+        gaps: list[Finding] = []
+        total = 0
+        count = 0
+        hit_limit = False
+        for dirpath, dirnames, filenames in os.walk(entry, followlinks=False):
+            dp = Path(dirpath)
+            kept_dirs = []
+            for dname in sorted(dirnames):
+                child = dp / dname
+                rel = child.relative_to(entry).as_posix()
+                if child.is_symlink():
+                    msg = f"{rel} is a link and was not followed"
+                    gaps.append(Finding("BKT-SKIP-004", msg, Severity.INFO, rel))
+                else:
+                    kept_dirs.append(dname)
+            dirnames[:] = kept_dirs
+            for fname in sorted(filenames):
+                count += 1
+                if count > scan.MAX_MEMBERS:
+                    gaps.append(
+                        Finding(
+                            "BKT-SKIP-002",
+                            f"archive limit hit: more than {scan.MAX_MEMBERS} members",
+                            Severity.INFO,
+                            entry.name,
+                        )
+                    )
+                    hit_limit = True
+                    break
+                child = dp / fname
+                rel = child.relative_to(entry).as_posix()
+                if child.is_symlink() or not child.resolve().is_relative_to(base):
+                    msg = f"{rel} is a link and was not followed"
+                    gaps.append(Finding("BKT-SKIP-004", msg, Severity.INFO, rel))
+                    continue
+                if not child.is_file():
+                    continue
+                try:
+                    data = _read_bytes(child, scan.MAX_MEMBER_BYTES + 1)
+                except OSError as exc:
+                    gaps.append(
+                        Finding("BKT-SKIP-001", f"could not read: {exc}", Severity.INFO, rel)
+                    )
+                    continue
+                if len(data) > scan.MAX_MEMBER_BYTES:
+                    gaps.append(
+                        Finding(
+                            "BKT-SKIP-002",
+                            f"archive limit hit: {rel} is over {scan.MAX_MEMBER_BYTES} bytes",
+                            Severity.INFO,
+                            entry.name,
+                        )
+                    )
+                    hit_limit = True
+                    break
+                total += len(data)
+                if total > scan.MAX_TOTAL_BYTES:
+                    gaps.append(
+                        Finding(
+                            "BKT-SKIP-002",
+                            f"archive limit hit: over {scan.MAX_TOTAL_BYTES} bytes",
+                            Severity.INFO,
+                            entry.name,
+                        )
+                    )
+                    hit_limit = True
+                    break
+                members.append((f"extension/{rel}", data))
+            if hit_limit:
+                break
+        pub = manifest.get("publisher", "")
+        name = manifest.get("name", "")
+        ver = manifest.get("version", "")
+        label = f"{pub}.{name}=={ver}" if pub and name and ver else entry.name
+        results.append(Result(label, "", vsix.scan_vsix(members, gaps), ecosystem="vsix"))
+    return results
+
+
+def scan_env(root: Path) -> list[Result]:
+    try:
+        sites = find_site_packages(root)
+    except ValueError:
+        if root.is_dir() and _is_extensions_root(root):
+            return _scan_extensions_dir(root)
+        raise
+    results: list[Result] = []
+    for site in sites:
         owned: set[str] = set()
         for dist_info in sorted(p for p in site.iterdir() if p.name.endswith(".dist-info")):
             if dist_info.is_dir() and not dist_info.is_symlink():
