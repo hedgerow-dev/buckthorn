@@ -1,7 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.6.3 - 2026-12-25
 
+- Added a bounded 200-event loopback ring buffer on `ProxyState` and `GET /events?since=<seq>` (returning `X-Hedgerow-Proxy: active`) so local tools such as `Hedgerow.app` and `hedgerow run` can inspect clean and blocked events without URL, query-string, or temp-path leaks.
+- Hardened the localhost proxy against DNS rebinding, CSRF, active HTML passthrough, and unbounded memory concurrency: validates `Host`, `Origin`, and `Sec-Fetch-Site` (HTTP 403), uses the bound address in `_base_url()`, sends `X-Content-Type-Options: nosniff` and `Content-Security-Policy: default-src 'none'; sandbox`, serves unscanned `/hf/` passthroughs as `application/octet-stream` with `Content-Disposition: attachment`, caps concurrent scan routes with `BoundedSemaphore(16)` (HTTP 503 on overflow while `/healthz` and `/events` stay responsive), and sets a 15s socket timeout.
 - `buckthorn init` pins the Action and pre-commit hook to v0.6.2.
 
 ## 0.6.2 - 2026-12-25
