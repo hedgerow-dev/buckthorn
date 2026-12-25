@@ -117,8 +117,9 @@ def mock_upstream():
             return
 
         def do_GET(self):
-            hits[self.path] = hits.get(self.path, 0) + 1
-            seen_headers[self.path] = {k.lower(): v for k, v in self.headers.items()}
+            req_path = urllib.parse.urlsplit(self.path).path
+            hits[req_path] = hits.get(req_path, 0) + 1
+            seen_headers[req_path] = {k.lower(): v for k, v in self.headers.items()}
             base = f"http://127.0.0.1:{self.server.server_address[1]}"
 
             def send(status, body, ctype="application/octet-stream", extra=None):
@@ -130,7 +131,7 @@ def mock_upstream():
                 self.end_headers()
                 self.wfile.write(body)
 
-            if self.path == "/simple/cleanpkg/":
+            if req_path == "/simple/cleanpkg/":
                 accept = self.headers.get("Accept", "")
                 if "json" in accept:
                     payload = {
@@ -159,15 +160,15 @@ def mock_upstream():
                         f'data-upload-time="{new_ts}">2.0.0</a>'
                     ).encode()
                     send(200, html_doc, "text/html; charset=utf-8")
-            elif self.path == "/files/cleanpkg-1.0.0-py3-none-any.whl.metadata":
+            elif req_path == "/files/cleanpkg-1.0.0-py3-none-any.whl.metadata":
                 send(200, b"Metadata-Version: 2.1\nName: cleanpkg\nVersion: 1.0.0\n", "text/plain")
-            elif self.path == "/files/cleanpkg-1.0.0-py3-none-any.whl":
+            elif req_path == "/files/cleanpkg-1.0.0-py3-none-any.whl":
                 send(200, clean_whl)
-            elif self.path == "/files/evilpkg-1.0.0-py3-none-any.whl":
+            elif req_path == "/files/evilpkg-1.0.0-py3-none-any.whl":
                 send(200, evil_whl)
-            elif self.path == "/files/ssrf.whl":
+            elif req_path == "/files/ssrf.whl":
                 send(302, b"", extra={"Location": "http://169.254.169.254/latest/meta-data/"})
-            elif self.path == "/npm/clean-npm":
+            elif req_path == "/npm/clean-npm":
                 pack = {
                     "name": "clean-npm",
                     "dist-tags": {"latest": "2.0.0"},
@@ -192,23 +193,23 @@ def mock_upstream():
                     },
                 }
                 send(200, json.dumps(pack).encode(), "application/json")
-            elif self.path == "/npm/clean-npm/-/clean-npm-1.0.0.tgz":
+            elif req_path == "/npm/clean-npm/-/clean-npm-1.0.0.tgz":
                 send(200, clean_tgz)
-            elif self.path == "/npm/evil-npm/-/evil-npm-1.0.0.tgz":
+            elif req_path == "/npm/evil-npm/-/evil-npm-1.0.0.tgz":
                 send(200, evil_tgz)
-            elif self.path == "/hf/org/repo/resolve/main/clean.py":
+            elif req_path == "/hf/org/repo/resolve/main/clean.py":
                 send(200, clean_py, "text/plain")
-            elif self.path == "/hf/org/repo/resolve/main/evil.py":
+            elif req_path == "/hf/org/repo/resolve/main/evil.py":
                 send(200, evil_py, "text/plain")
-            elif self.path == f"/hf/org/repo/resolve/{'a' * 40}/clean.py":
+            elif req_path == f"/hf/org/repo/resolve/{'a' * 40}/clean.py":
                 send(200, clean_py, "text/plain", {"ETag": '"etag-clean"'})
-            elif self.path == "/hf/org/repo/resolve/main/rel.py":
+            elif req_path == "/hf/org/repo/resolve/main/rel.py":
                 send(307, b"", extra={"Location": "/hf/org/repo/resolve/main/clean.py"})
-            elif self.path == "/hf/org/repo/resolve/main/ssrf.py":
+            elif req_path == "/hf/org/repo/resolve/main/ssrf.py":
                 send(302, b"", extra={"Location": "https://evil.example/payload.py"})
-            elif self.path == "/hf/org/repo/resolve/main/big.safetensors":
+            elif req_path == "/hf/org/repo/resolve/main/big.safetensors":
                 send(200, big_st)
-            elif self.path == "/hf/org/repo/resolve/main/big.pkl":
+            elif req_path == "/hf/org/repo/resolve/main/big.pkl":
                 send(200, big_pkl)
             else:
                 send(404, b"not found", "text/plain")
@@ -466,3 +467,167 @@ def test_healthz_does_not_deadlock_when_hayward_lazy_loaded():
         server.shutdown()
         server.server_close()
         thread.join(timeout=2.0)
+
+
+def test_events_endpoint_records_clean_and_blocked_without_leaking_urls(tmp_path, mock_upstream):
+    class FakeSnap:
+        ecosystems = {"pypi": {}}
+
+        def lookup(self, ecosystem, name, version):
+            if ecosystem == "pypi" and name == "cleanpkg" and version == "1.0.0":
+                return [
+                    osv.Finding(
+                        osv.RULE,
+                        "known malware MAL-2026-123",
+                        osv.Severity.CRITICAL,
+                        "cleanpkg-1.0.0-py3-none-any.whl",
+                        {"ecosystem": "pypi", "name": "cleanpkg", "version": "1.0.0"},
+                    )
+                ]
+            return []
+
+    secret_hdr = {"Authorization": "Bearer super-secret-token-xyz"}
+    clean_raw = f"{mock_upstream['base']}/files/cleanpkg-1.0.0-py3-none-any.whl?token=q-sec-1"
+    clean_u = urllib.parse.quote(clean_raw, safe="")
+    evil_raw = f"{mock_upstream['base']}/files/evilpkg-1.0.0-py3-none-any.whl?token=q-sec-2"
+    evil_u = urllib.parse.quote(evil_raw, safe="")
+
+    server, _state, url = _start_proxy(tmp_path / "p1", mock_upstream)
+    try:
+        code, _, _ = _fetch(
+            f"{url}/pypi-files/cleanpkg-1.0.0-py3-none-any.whl?u={clean_u}", secret_hdr
+        )
+        assert code == 200
+
+        # Second fetch hits disk cache.
+        code, _, hdrs = _fetch(
+            f"{url}/pypi-files/cleanpkg-1.0.0-py3-none-any.whl?u={clean_u}", secret_hdr
+        )
+        assert code == 200 and hdrs["x-hedgerow-scan"] == "disk-cached-clean"
+
+        # Flagged wheel.
+        code, _, _ = _fetch(
+            f"{url}/pypi-files/evilpkg-1.0.0-py3-none-any.whl?u={evil_u}", secret_hdr
+        )
+        assert code == 403
+
+        code, body, hdrs = _fetch(f"{url}/events")
+        assert code == 200
+        assert hdrs["x-hedgerow-proxy"] == "active"
+        raw_json = body.decode("utf-8")
+        for forbidden in (
+            mock_upstream["base"],
+            "super-secret-token-xyz",
+            "q-sec-1",
+            "q-sec-2",
+            "?u=",
+            "http://",
+            "https://",
+        ):
+            assert forbidden not in raw_json
+
+        payload = json.loads(raw_json)
+        events = payload["events"]
+        assert payload["latest_seq"] == 3
+        assert [e["verdict"] for e in events] == ["clean", "cached", "flagged"]
+        assert [e["seq"] for e in events] == [1, 2, 3]
+
+        flagged_rule = events[2]["rules"][0]
+        assert flagged_rule["rule_id"] == "BKT-PTH-001"
+        assert flagged_rule["severity"] == "medium"
+        assert flagged_rule["member"] == "evilpkg.pth"
+        assert flagged_rule["message"]
+
+        # since cursor filters older events.
+        code, body_since, hdrs_since = _fetch(f"{url}/events?since=1")
+        assert code == 200 and hdrs_since["x-hedgerow-proxy"] == "active"
+        since_payload = json.loads(body_since.decode("utf-8"))
+        assert since_payload["latest_seq"] == 3
+        assert [e["seq"] for e in since_payload["events"]] == [2, 3]
+
+        # Invalid or negative since defaults to 0.
+        for bad_q in ("since=-5", "since=abc"):
+            code, body_bad, _ = _fetch(f"{url}/events?{bad_q}")
+            assert code == 200
+            bad_payload = json.loads(body_bad.decode("utf-8"))
+            assert [e["seq"] for e in bad_payload["events"]] == [1, 2, 3]
+    finally:
+        _stop_proxy(server)
+
+    # OSV-blocked artifact event.
+    osv_server, _osv_state, osv_url = _start_proxy(
+        tmp_path / "p2", mock_upstream, osv_snapshot=FakeSnap()
+    )
+    try:
+        code, _, _ = _fetch(
+            f"{osv_url}/pypi-files/cleanpkg-1.0.0-py3-none-any.whl?u={clean_u}", secret_hdr
+        )
+        assert code == 403
+        code, body, hdrs = _fetch(f"{osv_url}/events")
+        assert code == 200 and hdrs["x-hedgerow-proxy"] == "active"
+        raw_json = body.decode("utf-8")
+        for forbidden in (
+            mock_upstream["base"],
+            "super-secret-token-xyz",
+            "q-sec-1",
+            "?u=",
+            "http://",
+            "https://",
+        ):
+            assert forbidden not in raw_json
+        osv_payload = json.loads(raw_json)
+        assert osv_payload["latest_seq"] == 1
+        assert osv_payload["events"][0]["verdict"] == "osv"
+        osv_rule = osv_payload["events"][0]["rules"][0]
+        assert osv_rule["rule_id"] == "BKT-OSV-001"
+        assert osv_rule["severity"] == "critical"
+        assert osv_rule["member"] == "cleanpkg-1.0.0-py3-none-any.whl"
+        assert "MAL-2026-123" in osv_rule["message"]
+    finally:
+        _stop_proxy(osv_server)
+
+
+def test_clean_member_and_serialize_rules_scrub_paths_and_urls():
+    assert proxy._clean_member("sub/../../var/folders/xx/tmp123/evil.whl", "fb.whl") == "evil.whl"
+    assert proxy._clean_member(".pth", "fb.whl") == ".pth"
+    assert proxy._clean_member("./.pth", "fb.whl") == ".pth"
+    assert proxy._clean_member("pkg/a.py?token=secret#frag", "fb.whl") == "pkg/a.py"
+    assert proxy._clean_member("pkg/a.py#frag?token=secret", "fb.whl") == "pkg/a.py"
+    assert proxy._clean_member("..", "fb.whl") == "fb.whl"
+
+    class FakeFinding:
+        def __init__(self, rule_id, severity, file_path, message):
+            self.rule_id = rule_id
+            self.severity = severity
+            self.file_path = file_path
+            self.message = message
+
+    rules = proxy._serialize_rules(
+        [
+            FakeFinding(
+                "BKT-TEST-1",
+                osv.Severity.HIGH,
+                "sub/../../var/folders/xx/tmp123/evil.whl#sha256=deadbeef",
+                (
+                    "fetched https://evil.example/x?token=abc "
+                    "and http://127.0.0.1:9999/y "
+                    "to /var/folders/xx/tmp123/evil.whl "
+                    "/tmp/scratch.bin "
+                    "/private/var/folders/yy/z"
+                ),
+            ),
+            FakeFinding("BKT-TEST-2", osv.Severity.MEDIUM, ".pth", "x" * 300),
+        ],
+        fallback_name="fb.whl",
+    )
+    assert rules[0]["member"] == "evil.whl"
+    assert "https://" not in rules[0]["message"]
+    assert "http://" not in rules[0]["message"]
+    assert "token=abc" not in rules[0]["message"]
+    assert "/var/folders" not in rules[0]["message"]
+    assert "/tmp/" not in rules[0]["message"]
+    assert "/private/" not in rules[0]["message"]
+    assert "[url]" in rules[0]["message"]
+    assert "[path]" in rules[0]["message"]
+    assert rules[1]["member"] == ".pth"
+    assert len(rules[1]["message"]) == 240
