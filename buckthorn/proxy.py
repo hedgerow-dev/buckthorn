@@ -8,6 +8,7 @@ Routes on one loopback port:
   /hf/...           Hugging Face Hub proxy (HF_ENDPOINT), redirects followed internally,
                     .py scanned with Buckthorn HF rules, model/config files with Hayward
   /healthz          Local in-memory counters only (zero outbound telemetry)
+  /events           Recent local scan events (ring buffer, zero URLs/secrets)
 
 Fail-closed: returns HTTP 403 Forbidden on flagged, not_verified, OSV hits, disallowed
 redirects, or oversized non-SafeTensors blobs. Multi-GB SafeTensors files validate their
@@ -30,6 +31,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -120,6 +122,13 @@ _HOP_BY_HOP = frozenset(
         "content-length",
     }
 )
+_FORCED_RESPONSE_HEADERS = frozenset(
+    {
+        "x-hedgerow-proxy",
+        "x-content-type-options",
+        "content-security-policy",
+    }
+)
 _HF_PASSTHROUGH_HEADERS = (
     "x-repo-commit",
     "x-linked-size",
@@ -135,6 +144,8 @@ _SIZE_UNITS = {"": 1, "k": 1024, "m": 1024**2, "g": 1024**3, "t": 1024**4}
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _COMMIT_PIN_RE = re.compile(r"/resolve/([0-9a-f]{40})/")
+_URL_RE = re.compile(r"https?://\S+")
+_TEMP_PATH_RE = re.compile(r"(?:/var/folders|/tmp|/private)/\S+")
 
 
 class DisallowedUpstreamError(Exception):
@@ -244,6 +255,49 @@ def _format_bkt_findings(findings: list[Finding]) -> str:
     if len(findings) > 10:
         lines.append(f"  - ... and {len(findings) - 10} more finding(s)")
     return "\n".join(lines)
+
+
+def _clean_member(raw: str, fallback: str) -> str:
+    text = raw or fallback
+    if not text:
+        return ""
+    if "://" in text:
+        text = urllib.parse.urlparse(text).path
+    text = text.split("#", 1)[0].split("?", 1)[0]
+    text = text.replace("\\", "/")
+    if text.startswith("/") or re.match(r"^[A-Za-z]:/", text):
+        base = posixpath.basename(text)
+        return fallback if base in ("", ".", "..") else base
+    norm = posixpath.normpath(text)
+    while norm.startswith("./"):
+        norm = norm[2:]
+    if norm in ("", ".", ".."):
+        return fallback
+    if norm.startswith("/") or norm.startswith("../") or "/../" in norm:
+        base = posixpath.basename(norm)
+        return fallback if base in ("", ".", "..") else base
+    return norm
+
+
+def _serialize_rules(findings: list[Any], fallback_name: str = "") -> list[dict[str, str]]:
+    out: list[dict[str, str]] = []
+    fallback = _clean_filename(fallback_name) if fallback_name else ""
+    for f in findings:
+        sev = str(
+            getattr(getattr(f, "severity", None), "value", getattr(f, "severity", ""))
+        ).lower()
+        member = _clean_member(str(getattr(f, "file_path", "") or ""), fallback)
+        raw_msg = str(getattr(f, "message", ""))
+        message = _TEMP_PATH_RE.sub("[path]", _URL_RE.sub("[url]", raw_msg))[:240]
+        out.append(
+            {
+                "rule_id": str(getattr(f, "rule_id", "")),
+                "severity": sev,
+                "member": member,
+                "message": message,
+            }
+        )
+    return out
 
 
 def _format_hw_findings(findings: list[Any], fallback_name: str) -> str:
@@ -400,6 +454,7 @@ class ProxyConfig:
     cache_max_bytes: int = DEFAULT_CACHE_MAX_BYTES
     min_age_seconds: int = 0
     timeout_s: float = DEFAULT_TIMEOUT_S
+    max_concurrency: int = 16
     enable_hayward: bool = True
     hayward_scanner: Any | None = None
     osv_snapshot: osv.Snapshot | None = None
@@ -410,6 +465,8 @@ class ProxyConfig:
 class ProxyState:
     def __init__(self, config: ProxyConfig) -> None:
         self.config = config
+        self.allow_non_loopback: bool = False
+        self._scan_sem = threading.BoundedSemaphore(max(1, config.max_concurrency))
         self.pypi_origin = _origin_tuple(config.pypi_upstream)
         self.npm_origin = _origin_tuple(config.npm_upstream)
         self.hf_origin = _origin_tuple(config.hf_upstream)
@@ -429,10 +486,42 @@ class ProxyState:
         }
         self._hayward = config.hayward_scanner
         self._hayward_attempted = config.hayward_scanner is not None
+        self._events: deque[dict[str, Any]] = deque(maxlen=200)
+        self._event_seq: int = 0
 
     def inc(self, key: str, delta: int = 1) -> None:
         with self._lock:
             self.stats[key] = self.stats.get(key, 0) + delta
+
+    def record_event(
+        self,
+        ecosystem: str,
+        artifact: str,
+        verdict: str,
+        sha256: str = "",
+        rules: list[dict[str, str]] | None = None,
+    ) -> None:
+        with self._lock:
+            self._event_seq += 1
+            seq = self._event_seq
+            self._events.append(
+                {
+                    "seq": seq,
+                    "ts": datetime.now(UTC).isoformat(),
+                    "ecosystem": ecosystem,
+                    "artifact": _clean_filename(artifact),
+                    "sha256": sha256,
+                    "verdict": verdict,
+                    "rules": list(rules) if rules else [],
+                }
+            )
+
+    def events_since(self, since: int = 0) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "latest_seq": self._event_seq,
+                "events": [e for e in self._events if e["seq"] > since],
+            }
 
     def get_hayward(self) -> Any | None:
         if not self.config.enable_hayward:
@@ -712,16 +801,48 @@ def _read_capped(resp: Any, max_bytes: int) -> bytes:
 def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
     class ProxyHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        timeout = 15.0
 
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
 
+        def _validate_browser_and_host(self) -> str | None:
+            for origin in self.headers.get_all("Origin") or ():
+                if origin.strip():
+                    return "Origin header not allowed"
+            for fetch_site in self.headers.get_all("Sec-Fetch-Site") or ():
+                if fetch_site.strip().lower() not in ("", "none"):
+                    return "cross-site browser request not allowed"
+            host_vals = self.headers.get_all("Host") or []
+            if len(host_vals) > 1:
+                return "multiple Host headers not allowed"
+            if host_vals:
+                try:
+                    parsed = urllib.parse.urlsplit(f"http://{host_vals[0].strip()}")
+                    port = parsed.port
+                except ValueError:
+                    return "invalid Host header"
+                if (
+                    not parsed.hostname
+                    or parsed.username
+                    or parsed.password
+                    or parsed.path
+                    or parsed.query
+                    or parsed.fragment
+                ):
+                    return "invalid Host header"
+                if not state.allow_non_loopback:
+                    bound_port = self.server.server_address[1]
+                    if parsed.hostname.lower() not in _LOOPBACK_HOSTS or port not in (
+                        None,
+                        bound_port,
+                    ):
+                        return "non-loopback or mismatched Host header not allowed"
+            return None
+
         def _base_url(self) -> str:
-            host = self.headers.get("Host")
-            if host:
-                return f"http://{host}"
             addr, port = self.server.server_address[:2]
-            return f"http://{addr}:{port}"
+            return f"http://[{addr}]:{port}" if ":" in str(addr) else f"http://{addr}:{port}"
 
         def _send_bytes(
             self,
@@ -735,9 +856,12 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("X-Hedgerow-Proxy", "active")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Security-Policy", "default-src 'none'; sandbox")
             if extra_headers:
                 for k, v in extra_headers.items():
-                    if k.lower() not in _HOP_BY_HOP and k.lower() != "x-hedgerow-proxy":
+                    low = k.lower()
+                    if low not in _HOP_BY_HOP and low not in _FORCED_RESPONSE_HEADERS:
                         self.send_header(k, v)
             self.send_header("Connection", "close")
             self.end_headers()
@@ -777,32 +901,58 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
             self._dispatch(head_only=False)
 
         def _dispatch(self, head_only: bool) -> None:
+            err = self._validate_browser_and_host()
+            if err is not None:
+                self._send_block(
+                    f"Buckthorn proxy blocked request: {err}", status=403, head_only=head_only
+                )
+                return
             parsed = urllib.parse.urlsplit(self.path)
             path = parsed.path
             if path == "/healthz":
                 body = json.dumps(state.health_snapshot()).encode("utf-8")
                 self._send_bytes(200, body, "application/json", head_only=head_only)
                 return
-            if path.startswith("/pypi-files/"):
-                self._handle_artifact_file(
-                    "pypi", path[len("/pypi-files/") :], parsed.query, head_only
+            if path == "/events":
+                params = urllib.parse.parse_qs(parsed.query)
+                raw_since = (params.get("since") or ["0"])[0]
+                try:
+                    since = max(0, int(raw_since))
+                except ValueError:
+                    since = 0
+                body = json.dumps(state.events_since(since)).encode("utf-8")
+                self._send_bytes(200, body, "application/json", head_only=head_only)
+                return
+            if not state._scan_sem.acquire(blocking=False):
+                self._send_block(
+                    "Buckthorn proxy busy: too many concurrent requests",
+                    status=503,
+                    head_only=head_only,
                 )
                 return
-            if path.startswith("/pypi/") or path == "/pypi":
-                self._handle_pypi_index(path[len("/pypi") :], parsed.query, head_only)
-                return
-            if path.startswith("/npm-files/"):
-                self._handle_artifact_file(
-                    "npm", path[len("/npm-files/") :], parsed.query, head_only
-                )
-                return
-            if path.startswith("/npm/") or path == "/npm":
-                self._handle_npm(path[len("/npm") :], parsed.query, head_only)
-                return
-            if path.startswith("/hf/") or path == "/hf":
-                self._handle_hf(path[len("/hf") :], parsed.query, head_only)
-                return
-            self._send_block("Buckthorn proxy: unknown route", status=404, head_only=head_only)
+            try:
+                if path.startswith("/pypi-files/"):
+                    self._handle_artifact_file(
+                        "pypi", path[len("/pypi-files/") :], parsed.query, head_only
+                    )
+                    return
+                if path.startswith("/pypi/") or path == "/pypi":
+                    self._handle_pypi_index(path[len("/pypi") :], parsed.query, head_only)
+                    return
+                if path.startswith("/npm-files/"):
+                    self._handle_artifact_file(
+                        "npm", path[len("/npm-files/") :], parsed.query, head_only
+                    )
+                    return
+                if path.startswith("/npm/") or path == "/npm":
+                    self._handle_npm(path[len("/npm") :], parsed.query, head_only)
+                    return
+                if path.startswith("/hf/") or path == "/hf":
+                    self._handle_hf(path[len("/hf") :], parsed.query, head_only)
+                    return
+                self._send_block("Buckthorn proxy: unknown route", status=404, head_only=head_only)
+            finally:
+                state._scan_sem.release()
 
         def _handle_pypi_index(self, rest: str, query: str, head_only: bool) -> None:
             upstream = state.config.pypi_upstream.rstrip("/") + (
@@ -919,6 +1069,7 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
             suffixes = _PYPI_CDN_SUFFIXES if ecosystem == "pypi" else ()
             if not _host_allowed(target_url, origin, hosts, suffixes):
                 state.inc("blocked_disallowed_url")
+                state.record_event(ecosystem, filename, "disallowed_url")
                 self._send_block(
                     f"Buckthorn proxy blocked {filename}: upstream URL not allowed",
                     head_only=head_only,
@@ -935,6 +1086,9 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
             )
             if osv_hits:
                 state.inc("blocked_osv")
+                state.record_event(
+                    ecosystem, filename, "osv", rules=_serialize_rules(osv_hits, filename)
+                )
                 self._send_block(
                     f"Buckthorn proxy blocked {filename} (known malware, OSV):\n"
                     f"{_format_bkt_findings(osv_hits)}",
@@ -953,6 +1107,7 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
                     data, ctype = hit
                     state.inc("disk_cache_hits")
                     state.inc("clean_cache_hits")
+                    state.record_event(ecosystem, filename, "cached", sha256="")
                     self._send_bytes(
                         200,
                         data,
@@ -972,10 +1127,12 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
                     ctype = resp.headers.get("Content-Type", "application/octet-stream")
             except DisallowedUpstreamError as exc:
                 state.inc("blocked_disallowed_url")
+                state.record_event(ecosystem, filename, "disallowed_url")
                 self._send_block(f"Buckthorn proxy blocked {filename}: {exc}", head_only=head_only)
                 return
             except ArtifactTooLargeError as exc:
                 state.inc("blocked_size_cap")
+                state.record_event(ecosystem, filename, "size_cap")
                 self._send_block(
                     f"Buckthorn proxy blocked {filename} (not_verified): {exc}",
                     head_only=head_only,
@@ -1002,6 +1159,7 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
             cache_kind = f"{ecosystem}:{suffix}"
             if state.cache.has_clean_sha(cache_kind, sha):
                 state.inc("clean_cache_hits")
+                state.record_event(ecosystem, filename, "cached", sha256=sha)
                 if url_key:
                     state.cache.store_clean(
                         ecosystem, sha, filename, data, url_key=url_key, content_type=ctype
@@ -1017,6 +1175,13 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
             verdict = result.verdict
             if verdict == "flagged":
                 state.inc("blocked_flagged")
+                state.record_event(
+                    ecosystem,
+                    filename,
+                    "flagged",
+                    sha256=sha,
+                    rules=_serialize_rules(result.findings, filename),
+                )
                 self._send_block(
                     f"Buckthorn proxy blocked {filename} (flagged):\n"
                     f"{_format_bkt_findings(result.findings)}",
@@ -1025,6 +1190,13 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
                 return
             if verdict != "clean":
                 state.inc("blocked_not_verified")
+                state.record_event(
+                    ecosystem,
+                    filename,
+                    "not_verified",
+                    sha256=sha,
+                    rules=_serialize_rules(result.findings, filename),
+                )
                 self._send_block(
                     f"Buckthorn proxy blocked {filename} ({verdict}):\n"
                     f"{_format_bkt_findings(result.findings)}",
@@ -1033,6 +1205,7 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
                 return
 
             state.inc("clean_scans")
+            state.record_event(ecosystem, filename, "clean", sha256=sha)
             state.cache.store_clean(cache_kind, sha, filename, data, content_type=ctype)
             if url_key:
                 state.cache.store_clean(
@@ -1115,6 +1288,7 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
                     data, ctype = hit
                     state.inc("disk_cache_hits")
                     state.inc("clean_cache_hits")
+                    state.record_event("hf", fname, "cached", sha256="")
                     self._send_bytes(
                         200,
                         data,
@@ -1135,6 +1309,7 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
                 )
             except DisallowedUpstreamError as exc:
                 state.inc("blocked_disallowed_url")
+                state.record_event("hf", fname, "disallowed_url")
                 self._send_block(f"Buckthorn proxy blocked {fname}: {exc}", head_only=head_only)
                 return
             except urllib.error.HTTPError as exc:
@@ -1173,6 +1348,19 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
                     scanner = state.get_hayward()
                     if scanner is None:
                         state.inc("blocked_not_verified")
+                        state.record_event(
+                            "hf",
+                            fname,
+                            "not_verified",
+                            rules=[
+                                {
+                                    "rule_id": "MFV-SKIP-NO-HAYWARD",
+                                    "severity": "info",
+                                    "member": fname,
+                                    "message": "hayward is not installed",
+                                }
+                            ],
+                        )
                         self._send_block(
                             f"Buckthorn proxy blocked {fname} (not_verified): "
                             "hayward is not installed",
@@ -1182,6 +1370,19 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
                     prefix = _read_exact(resp, 8)
                     if len(prefix) < 8:
                         state.inc("blocked_not_verified")
+                        state.record_event(
+                            "hf",
+                            fname,
+                            "not_verified",
+                            rules=[
+                                {
+                                    "rule_id": "MFV-SKIP-ST-TRUNCATED",
+                                    "severity": "info",
+                                    "member": fname,
+                                    "message": "truncated safetensors header",
+                                }
+                            ],
+                        )
                         self._send_block(
                             f"Buckthorn proxy blocked {fname} (not_verified): "
                             "truncated safetensors header",
@@ -1191,6 +1392,19 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
                     header_size = struct.unpack("<Q", prefix)[0]
                     if header_size > _SAFETENSORS_MAX_HEADER or 8 + header_size > declared_len:
                         state.inc("blocked_flagged")
+                        state.record_event(
+                            "hf",
+                            fname,
+                            "flagged",
+                            rules=[
+                                {
+                                    "rule_id": "MFV-ST-HEADER",
+                                    "severity": "high",
+                                    "member": fname,
+                                    "message": f"invalid safetensors header size {header_size}",
+                                }
+                            ],
+                        )
                         self._send_block(
                             f"Buckthorn proxy blocked {fname} (flagged): "
                             f"invalid safetensors header size {header_size}",
@@ -1200,6 +1414,19 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
                     header_bytes = prefix + _read_exact(resp, header_size)
                     if len(header_bytes) != 8 + header_size:
                         state.inc("blocked_not_verified")
+                        state.record_event(
+                            "hf",
+                            fname,
+                            "not_verified",
+                            rules=[
+                                {
+                                    "rule_id": "MFV-SKIP-ST-INCOMPLETE",
+                                    "severity": "info",
+                                    "member": fname,
+                                    "message": "incomplete safetensors header",
+                                }
+                            ],
+                        )
                         self._send_block(
                             f"Buckthorn proxy blocked {fname} (not_verified): "
                             "incomplete safetensors header",
@@ -1209,8 +1436,15 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
                     findings = scanner.scan_bytes(fname, header_bytes, total_size=declared_len)
                     if findings:
                         verdict = _hw_verdict(findings)
+                        event_verdict = "flagged" if verdict == "flagged" else "not_verified"
                         state.inc(
                             "blocked_flagged" if verdict == "flagged" else "blocked_not_verified"
+                        )
+                        state.record_event(
+                            "hf",
+                            fname,
+                            event_verdict,
+                            rules=_serialize_rules(findings, fname),
                         )
                         self._send_block(
                             f"Buckthorn proxy blocked {fname} ({verdict}):\n"
@@ -1219,13 +1453,17 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
                         )
                         return
                     state.inc("clean_scans")
+                    state.record_event("hf", fname, "clean", sha256="")
                     self.send_response(200)
                     self.send_header("Content-Type", ctype)
                     self.send_header("Content-Length", str(declared_len))
                     self.send_header("X-Hedgerow-Proxy", "active")
                     self.send_header("X-Hedgerow-Scan", "stream-clean")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.send_header("Content-Security-Policy", "default-src 'none'; sandbox")
                     for k, v in out_headers.items():
-                        if k.lower() not in _HOP_BY_HOP and k.lower() != "x-hedgerow-proxy":
+                        low = k.lower()
+                        if low not in _HOP_BY_HOP and low not in _FORCED_RESPONSE_HEADERS:
                             self.send_header(k, v)
                     self.send_header("Connection", "close")
                     self.end_headers()
@@ -1242,6 +1480,7 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
                     data = _read_capped(resp, state.config.max_bytes)
                 except ArtifactTooLargeError as exc:
                     state.inc("blocked_size_cap")
+                    state.record_event("hf", fname, "size_cap")
                     self._send_block(
                         f"Buckthorn proxy blocked {fname} (not_verified): {exc}",
                         head_only=head_only,
@@ -1249,13 +1488,26 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
                     return
 
             if not (is_code or is_model):
-                self._send_bytes(200, data, ctype, out_headers, head_only=head_only)
+                passthrough_headers = {
+                    k: v
+                    for k, v in out_headers.items()
+                    if k.lower() not in ("content-type", "content-disposition")
+                }
+                passthrough_headers["Content-Disposition"] = "attachment"
+                self._send_bytes(
+                    200,
+                    data,
+                    "application/octet-stream",
+                    passthrough_headers,
+                    head_only=head_only,
+                )
                 return
 
             sha = hashlib.sha256(data).hexdigest()
             cache_kind = f"hf:{Path(fname).suffix.lower()}"
             if state.cache.has_clean_sha(cache_kind, sha):
                 state.inc("clean_cache_hits")
+                state.record_event("hf", fname, "cached", sha256=sha)
                 url_key = _immutable_cache_key("hf", upstream, etag=etag)
                 if url_key:
                     state.cache.store_clean(
@@ -1271,10 +1523,18 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
                     result, state.config.allow_entries, state.config.ack_entries
                 )
                 if result.verdict != "clean":
+                    event_verdict = "flagged" if result.verdict == "flagged" else "not_verified"
                     key = (
                         "blocked_flagged" if result.verdict == "flagged" else "blocked_not_verified"
                     )
                     state.inc(key)
+                    state.record_event(
+                        "hf",
+                        fname,
+                        event_verdict,
+                        sha256=sha,
+                        rules=_serialize_rules(result.findings, fname),
+                    )
                     self._send_block(
                         f"Buckthorn proxy blocked {fname} ({result.verdict}):\n"
                         f"{_format_bkt_findings(result.findings)}",
@@ -1285,6 +1545,20 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
                 scanner = state.get_hayward()
                 if scanner is None:
                     state.inc("blocked_not_verified")
+                    state.record_event(
+                        "hf",
+                        fname,
+                        "not_verified",
+                        sha256=sha,
+                        rules=[
+                            {
+                                "rule_id": "MFV-SKIP-NO-HAYWARD",
+                                "severity": "info",
+                                "member": fname,
+                                "message": "hayward is not installed",
+                            }
+                        ],
+                    )
                     self._send_block(
                         f"Buckthorn proxy blocked {fname} (not_verified): hayward is not installed",
                         head_only=head_only,
@@ -1293,8 +1567,16 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
                 findings = scanner.scan_bytes(fname, data)
                 verdict = _hw_verdict(findings)
                 if verdict != "clean":
+                    event_verdict = "flagged" if verdict == "flagged" else "not_verified"
                     key = "blocked_flagged" if verdict == "flagged" else "blocked_not_verified"
                     state.inc(key)
+                    state.record_event(
+                        "hf",
+                        fname,
+                        event_verdict,
+                        sha256=sha,
+                        rules=_serialize_rules(findings, fname),
+                    )
                     self._send_block(
                         f"Buckthorn proxy blocked {fname} ({verdict}):\n"
                         f"{_format_hw_findings(findings, fname)}",
@@ -1303,6 +1585,7 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
                     return
 
             state.inc("clean_scans")
+            state.record_event("hf", fname, "clean", sha256=sha)
             url_key = _immutable_cache_key("hf", upstream, etag=etag)
             state.cache.store_clean(cache_kind, sha, fname, data, content_type=ctype)
             if url_key:
@@ -1359,6 +1642,7 @@ def start_server(
             f"refusing to bind non-loopback host {host!r} without --allow-non-loopback"
         )
     state = ProxyState(config)
+    state.allow_non_loopback = allow_non_loopback
     server = _QuietServer((host, port), _make_handler(state))
     bound_host, bound_port = server.server_address[:2]
     url = f"http://{bound_host}:{bound_port}"
