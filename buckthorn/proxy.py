@@ -18,6 +18,7 @@ header and layout arithmetic via Hayward scan_bytes(..., total_size=...) before 
 from __future__ import annotations
 
 import hashlib
+import hmac
 import html
 import json
 import os
@@ -125,6 +126,7 @@ _HOP_BY_HOP = frozenset(
 _FORCED_RESPONSE_HEADERS = frozenset(
     {
         "x-hedgerow-proxy",
+        "x-hedgerow-nonce",
         "x-content-type-options",
         "content-security-policy",
     }
@@ -460,6 +462,7 @@ class ProxyConfig:
     osv_snapshot: osv.Snapshot | None = None
     allow_entries: list[dict[str, str]] = field(default_factory=list)
     ack_entries: list[dict[str, str]] = field(default_factory=list)
+    auth_nonce: str = ""
 
 
 class ProxyState:
@@ -851,6 +854,7 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
             content_type: str = "application/octet-stream",
             extra_headers: dict[str, str] | None = None,
             head_only: bool = False,
+            nonce_header: str = "",
         ) -> None:
             self.send_response(status)
             self.send_header("Content-Type", content_type)
@@ -858,6 +862,8 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
             self.send_header("X-Hedgerow-Proxy", "active")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Content-Security-Policy", "default-src 'none'; sandbox")
+            if nonce_header:
+                self.send_header("X-Hedgerow-Nonce", nonce_header)
             if extra_headers:
                 for k, v in extra_headers.items():
                     low = k.lower()
@@ -909,19 +915,36 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
                 return
             parsed = urllib.parse.urlsplit(self.path)
             path = parsed.path
-            if path == "/healthz":
-                body = json.dumps(state.health_snapshot()).encode("utf-8")
-                self._send_bytes(200, body, "application/json", head_only=head_only)
-                return
-            if path == "/events":
-                params = urllib.parse.parse_qs(parsed.query)
-                raw_since = (params.get("since") or ["0"])[0]
-                try:
-                    since = max(0, int(raw_since))
-                except ValueError:
-                    since = 0
-                body = json.dumps(state.events_since(since)).encode("utf-8")
-                self._send_bytes(200, body, "application/json", head_only=head_only)
+            if path in ("/healthz", "/events"):
+                nonce = state.config.auth_nonce
+                if nonce:
+                    nonce_vals = self.headers.get_all("X-Hedgerow-Nonce") or []
+                    got = nonce_vals[0].strip() if len(nonce_vals) == 1 else ""
+                    if not got or not hmac.compare_digest(
+                        got.encode("utf-8"), nonce.encode("utf-8")
+                    ):
+                        self._send_block(
+                            "Buckthorn proxy: invalid or missing X-Hedgerow-Nonce",
+                            head_only=head_only,
+                        )
+                        return
+                if path == "/healthz":
+                    body = json.dumps(state.health_snapshot()).encode("utf-8")
+                else:
+                    params = urllib.parse.parse_qs(parsed.query)
+                    raw_since = (params.get("since") or ["0"])[0]
+                    try:
+                        since = max(0, int(raw_since))
+                    except ValueError:
+                        since = 0
+                    body = json.dumps(state.events_since(since)).encode("utf-8")
+                self._send_bytes(
+                    200,
+                    body,
+                    "application/json",
+                    head_only=head_only,
+                    nonce_header=nonce,
+                )
                 return
             if not state._scan_sem.acquire(blocking=False):
                 self._send_block(

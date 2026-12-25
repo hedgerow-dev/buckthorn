@@ -891,3 +891,105 @@ def test_concurrency_cap_returns_503_while_status_stays_200(tmp_path):
         upstream.shutdown()
         upstream.server_close()
         up_thread.join(timeout=2.0)
+
+
+def test_auth_nonce_protects_control_endpoints_without_breaking_registries(tmp_path):
+    class SimpleHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):  # noqa: A002
+            return
+
+        def do_GET(self):
+            body = b"<html><body><a href='/simple/cleanpkg/'>cleanpkg</a></body></html>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    upstream = ThreadingHTTPServer(("127.0.0.1", 0), SimpleHandler)
+    up_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+    up_thread.start()
+    up_base = f"http://127.0.0.1:{upstream.server_address[1]}"
+
+    nonce = "deadbeef0123456789abcdef"
+    cfg = proxy.ProxyConfig(
+        pypi_upstream=f"{up_base}/simple",
+        npm_upstream=f"{up_base}/npm",
+        hf_upstream=f"{up_base}/hf",
+        cache_dir=tmp_path / "cache",
+        auth_nonce=nonce,
+    )
+    server, _state, url = proxy.start_server(cfg, host="127.0.0.1", port=0)
+    srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    srv_thread.start()
+
+    try:
+        for path in ("/healthz", "/events"):
+            # Missing, empty, wrong, and non-ASCII nonce headers all fail closed with 403.
+            for bad_headers in (
+                {},
+                {"X-Hedgerow-Nonce": ""},
+                {"X-Hedgerow-Nonce": "wrong-nonce"},
+                {"X-Hedgerow-Nonce": "\xe9"},
+            ):
+                code, body, hdrs = _fetch(f"{url}{path}", bad_headers)
+                assert code == 403
+                assert b"invalid or missing X-Hedgerow-Nonce" in body
+                assert nonce.encode("utf-8") not in body
+                assert "x-hedgerow-nonce" not in hdrs
+
+            # Duplicate X-Hedgerow-Nonce headers fail closed with 403.
+            parsed = urllib.parse.urlsplit(url)
+            conn = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=10)
+            try:
+                conn.putrequest("GET", path)
+                conn.putheader("X-Hedgerow-Nonce", nonce)
+                conn.putheader("X-Hedgerow-Nonce", nonce)
+                conn.endheaders()
+                resp = conn.getresponse()
+                dup_body = resp.read()
+                dup_hdrs = {k.lower(): v for k, v in resp.getheaders()}
+                assert resp.status == 403
+                assert nonce.encode("utf-8") not in dup_body
+                assert "x-hedgerow-nonce" not in dup_hdrs
+            finally:
+                conn.close()
+
+            # Valid nonce succeeds and echoes X-Hedgerow-Nonce on GET and HEAD.
+            code, _body, hdrs = _fetch(f"{url}{path}", {"X-Hedgerow-Nonce": nonce})
+            assert code == 200
+            assert hdrs["x-hedgerow-nonce"] == nonce
+
+            head_req = urllib.request.Request(
+                f"{url}{path}", headers={"X-Hedgerow-Nonce": nonce}, method="HEAD"
+            )
+            with urllib.request.urlopen(head_req, timeout=5) as resp:
+                assert resp.status == 200
+                assert resp.headers.get("X-Hedgerow-Nonce") == nonce
+
+        # Registry routes still work without X-Hedgerow-Nonce and do not echo it.
+        code, _body, hdrs = _fetch(f"{url}/pypi/")
+        assert code == 200
+        assert "x-hedgerow-nonce" not in hdrs
+    finally:
+        _stop_proxy(server)
+        srv_thread.join(timeout=2.0)
+        upstream.shutdown()
+        upstream.server_close()
+        up_thread.join(timeout=2.0)
+
+
+def test_default_empty_auth_nonce_allows_control_endpoints(tmp_path):
+    cfg = proxy.ProxyConfig(cache_dir=tmp_path / "cache")
+    assert cfg.auth_nonce == ""
+    server, _state, url = proxy.start_server(cfg, host="127.0.0.1", port=0)
+    srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    srv_thread.start()
+    try:
+        for path in ("/healthz", "/events"):
+            code, _body, hdrs = _fetch(f"{url}{path}")
+            assert code == 200
+            assert "x-hedgerow-nonce" not in hdrs
+    finally:
+        _stop_proxy(server)
+        srv_thread.join(timeout=2.0)
