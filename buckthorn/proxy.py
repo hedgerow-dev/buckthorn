@@ -238,6 +238,28 @@ def _clean_filename(name: str) -> str:
     return base
 
 
+def _normalize_pypi_metadata_request(filename: str, target_url: str) -> tuple[str, str]:
+    """Map uv- and pip-style PEP 658 metadata requests onto (name, wheel URL).
+
+    uv requests ``/pypi-files/<wheel>.metadata?u=<wheel-url>``. pip builds the
+    metadata URL as ``url_without_fragment + ".metadata"``. Rewritten links put
+    the upstream URL in ``?u=``, so pip's suffix lands on that query value:
+    ``/pypi-files/<wheel>?u=<wheel-url>.metadata``. Return the wheel URL (no
+    ``.metadata`` suffix) so the existing metadata serve path can fetch it.
+    """
+    if filename.endswith(".whl.metadata"):
+        return filename, target_url
+    if not target_url.endswith(".metadata"):
+        return filename, target_url
+    wheel_url = target_url[: -len(".metadata")]
+    wheel_path = urllib.parse.urlsplit(wheel_url).path
+    if not wheel_path.lower().endswith(".whl"):
+        return filename, target_url
+    if filename.lower().endswith(".whl"):
+        return f"{filename}.metadata", wheel_url
+    return f"{_clean_filename(wheel_path)}.metadata", wheel_url
+
+
 def _is_hf_code(path: str) -> bool:
     return path.lower().endswith(".py")
 
@@ -1082,6 +1104,8 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
                 return
             target_url = targets[0]
             fname = _clean_filename(raw_name)
+            if ecosystem == "pypi":
+                fname, target_url = _normalize_pypi_metadata_request(fname, target_url)
             self._scan_and_serve_artifact(ecosystem, fname, target_url, head_only)
 
         def _scan_and_serve_artifact(
@@ -1100,6 +1124,7 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
                 return
             # PEP 658: uv and pip ask for <wheel>.metadata next to the wheel. It is plain
             # text, not an artifact: the wheel itself is still scanned when it is fetched.
+            # pip's suffix can arrive on ?u= after link rewrite; that is normalized above.
             is_metadata = ecosystem == "pypi" and filename.endswith(".whl.metadata")
             osv_name = filename[: -len(".metadata")] if is_metadata else filename
             osv_hits = (

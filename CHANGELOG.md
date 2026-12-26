@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `buckthorn proxy` serves pip's PEP 658 metadata requests on rewritten wheel links. pip appends `.metadata` to the full URL, which landed in `?u=` and made the proxy scan the metadata text as a wheel (`BKT-SKIP-001`, HTTP 403). The wheel itself is still scanned when it is fetched.
 - `buckthorn init` pins the Action and pre-commit hook to v0.6.4.
 
 ## 0.6.4 - 2026-12-25
