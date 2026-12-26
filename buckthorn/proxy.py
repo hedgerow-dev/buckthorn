@@ -915,6 +915,19 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
                 return
             parsed = urllib.parse.urlsplit(self.path)
             path = parsed.path
+            if path in ("", "/"):
+                body = (
+                    b"Buckthorn / Hedgerow local package proxy is running here.\n"
+                    b"Routes: /pypi/, /npm/, /hf/, /healthz\n"
+                    b"To open the web dashboard, run: hedgerow ui\n"
+                )
+                self._send_bytes(
+                    200,
+                    body,
+                    "text/plain; charset=utf-8",
+                    head_only=head_only,
+                )
+                return
             if path in ("/healthz", "/events"):
                 nonce = state.config.auth_nonce
                 if nonce:
