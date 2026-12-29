@@ -98,6 +98,57 @@ _FILE_LOADERS = frozenset(
     }
 )
 _ANYWHERE = frozenset({"hidden", "encoded", "discord", "telegram", "public_ip", "drop_host"})
+_FS_MUTATION_CALLS = frozenset(
+    {
+        "os.remove",
+        "os.unlink",
+        "os.rmdir",
+        "os.removedirs",
+        "os.rename",
+        "os.replace",
+        "shutil.rmtree",
+        "shutil.copy",
+        "shutil.copy2",
+        "shutil.copyfile",
+        "shutil.copyfileobj",
+        "shutil.copytree",
+        "shutil.move",
+    }
+)
+_FS_MUTATION_METHODS = frozenset({"unlink", "rmdir"})
+_HOST_PATH_OPENERS = frozenset({"open", "io.open", "codecs.open"})
+_PATH_CTORS = frozenset(
+    {
+        "pathlib.Path",
+        "Path",
+        "pathlib.PosixPath",
+        "PosixPath",
+        "pathlib.WindowsPath",
+        "WindowsPath",
+    }
+)
+_PATH_IO_METHODS = frozenset({"read_text", "read_bytes", "write_text", "write_bytes", "open"})
+_SAFE_ABS_PATHS = frozenset(
+    {
+        "/dev/null",
+        "/dev/stdout",
+        "/dev/stderr",
+        "/dev/stdin",
+        "/dev/urandom",
+        "/dev/zero",
+        "/proc/cpuinfo",
+    }
+)
+_WIN_ABS_PATH = re.compile(r"^[A-Za-z]:[/\\]")
+
+
+def _is_hardcoded_host_path(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and value not in _SAFE_ABS_PATHS
+        and ((value.startswith("/") and len(value) > 1) or bool(_WIN_ABS_PATH.match(value)))
+    )
+
 
 Read = Callable[[str], bytes]  # a repo file by its path; raises _Gap
 Function = ast.FunctionDef | ast.AsyncFunctionDef
@@ -466,6 +517,8 @@ class _Follower:
         self.classes: set[tuple[ast.ClassDef, bool]] = set()
         self.seen: set[tuple[Function, tuple]] = set()  # (function, classes self may be)
         self.fetching: dict[str, list[tuple[int, str]]] = {key: [] for key in modules}
+        self.fs_mutations: dict[str, list[tuple[int, str]]] = {key: [] for key in modules}
+        self.host_paths: dict[str, list[tuple[int, str]]] = {key: [] for key in modules}
 
     def resolve(self, key: str, name: str, depth: int = 0) -> tuple[str, ast.AST | None] | None:
         """What a name in a file is: (file, function or class), (file, None) for a
@@ -557,12 +610,41 @@ class _Follower:
                             self.reach(owner_key, item, f"{cls.name}.{item.name}", methods)
 
     def check_call(self, key: str, call: ast.Call) -> None:
-        """Calls that fetch more code: hub downloads of .py files, dynamic module
-        loaders, another repo's remote code. Kept as (line, detail) per file."""
+        """Calls that fetch more code, mutate local files, or read hardcoded host paths."""
         name = _dotted(call.func, self.modules[key].aliases)
         last = name.rpartition(".")[2] or (
             call.func.attr if isinstance(call.func, ast.Attribute) else ""
         )
+        aliases = self.modules[key].aliases
+        if name in _FS_MUTATION_CALLS:
+            self.fs_mutations[key].append((call.lineno, f"calls {name}"))
+        elif (
+            isinstance(call.func, ast.Attribute)
+            and call.func.attr in _FS_MUTATION_METHODS
+            and isinstance(call.func.value, ast.Call)
+            and _dotted(call.func.value.func, aliases) in _PATH_CTORS
+        ):
+            self.fs_mutations[key].append((call.lineno, f"calls Path.{call.func.attr}()"))
+        if name in _HOST_PATH_OPENERS:
+            kw_name = "filename" if name == "codecs.open" else "file"
+            path_arg = (
+                call.args[0]
+                if call.args
+                else next((k.value for k in call.keywords if k.arg == kw_name), None)
+            )
+            if isinstance(path_arg, ast.Constant) and _is_hardcoded_host_path(path_arg.value):
+                self.host_paths[key].append((call.lineno, f"{name}({path_arg.value!r})"))
+        elif (
+            isinstance(call.func, ast.Attribute)
+            and call.func.attr in _PATH_IO_METHODS
+            and isinstance(call.func.value, ast.Call)
+            and _dotted(call.func.value.func, aliases) in _PATH_CTORS
+            and call.func.value.args
+            and isinstance(call.func.value.args[0], ast.Constant)
+            and _is_hardcoded_host_path(call.func.value.args[0].value)
+        ):
+            arg_val = call.func.value.args[0].value
+            self.host_paths[key].append((call.lineno, f"Path({arg_val!r}).{call.func.attr}()"))
         trusted = any(
             k.arg == "trust_remote_code"
             and isinstance(k.value, ast.Constant)
@@ -607,15 +689,124 @@ def _check_code(files: dict[str, bytes], entries: set[tuple[str, str]]) -> list[
             message = f"could not parse as Python: {exc}"
             findings.append(Finding("BKT-SKIP-003", message, Severity.INFO, key))
     follower = _Follower(modules)
+    raises_by_key: dict[str, list[int]] = {key: [] for key in modules}
     try:
         with _deep_recursion():
             findings += _follow(follower, modules, entries)
+            for key in modules:
+                raises_by_key[key] = _unconditional_raises(follower, key)
     except RecursionError:
         message = "calls nest too deeply to follow them all"
         findings += [Finding("BKT-SKIP-003", message, Severity.INFO, key) for key in modules]
     for key in modules:
-        findings += _file_findings(key, files[key], follower.reached[key], follower.fetching[key])
+        findings += _file_findings(
+            key,
+            files[key],
+            follower.reached[key],
+            follower.fetching[key],
+            follower.fs_mutations[key],
+            follower.host_paths[key],
+            raises_by_key[key],
+        )
     return findings
+
+
+_SUPPRESS_CALLS = frozenset({"contextlib.suppress", "suppress"})
+_TRY_TYPES: tuple[type[ast.AST], ...] = (
+    (ast.Try, ast.TryStar) if hasattr(ast, "TryStar") else (ast.Try,)
+)
+
+
+def _is_suppress_with(stmt: ast.With | ast.AsyncWith, aliases: dict[str, str]) -> bool:
+    for item in stmt.items:
+        ctx = item.context_expr
+        if isinstance(ctx, ast.Call) and _dotted(ctx.func, aliases) in _SUPPRESS_CALLS:
+            return True
+    return False
+
+
+def _definitely_raises(stmts: list[ast.stmt], aliases: dict[str, str]) -> bool:
+    for stmt in stmts:
+        if isinstance(stmt, ast.Raise):
+            return True
+        if isinstance(stmt, (ast.With, ast.AsyncWith)) and not _is_suppress_with(stmt, aliases):
+            if _definitely_raises(stmt.body, aliases):
+                return True
+        elif isinstance(stmt, _TRY_TYPES):
+            if (not stmt.handlers and _definitely_raises(stmt.body, aliases)) or (  # type: ignore[attr-defined]
+                _definitely_raises(stmt.finalbody, aliases)  # type: ignore[attr-defined]
+            ):
+                return True
+        elif isinstance(stmt, ast.ClassDef) and _definitely_raises(stmt.body, aliases):
+            return True
+    return False
+
+
+def _has_own_return(stmts: list[ast.stmt], aliases: dict[str, str]) -> bool:
+    """Return True if a reachable `return` executes in this function (ignoring nested defs)."""
+    for stmt in stmts:
+        if isinstance(stmt, ast.Raise):
+            return False
+        if isinstance(stmt, ast.Return):
+            return True
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        if isinstance(stmt, _TRY_TYPES) and _definitely_raises(stmt.finalbody, aliases):  # type: ignore[attr-defined]
+            return False
+        for field in ("body", "orelse", "finalbody"):
+            sub = getattr(stmt, field, None)
+            if isinstance(sub, list) and _has_own_return(sub, aliases):
+                return True
+        for block in (*getattr(stmt, "handlers", []), *getattr(stmt, "cases", [])):
+            if _has_own_return(block.body, aliases):
+                return True
+    return False
+
+
+def _unconditional_raises(follower: _Follower, key: str) -> list[int]:
+    """Line numbers in `key` where module import unconditionally raises an exception."""
+    module = follower.modules.get(key)
+    if module is None:
+        return []
+    lines: list[int] = []
+    visited: set[ast.FunctionDef] = set()
+
+    def walk(cur_key: str, stmts: list[ast.stmt], call_line: int | None) -> None:
+        cur_mod = follower.modules.get(cur_key)
+        aliases = cur_mod.aliases if cur_mod is not None else {}
+        for stmt in stmts:
+            if isinstance(stmt, ast.Raise):
+                lines.append(call_line if call_line is not None else stmt.lineno)
+            elif isinstance(stmt, ast.ClassDef):
+                walk(cur_key, stmt.body, call_line)
+            elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+                if not _is_suppress_with(stmt, aliases):
+                    walk(cur_key, stmt.body, call_line)
+            elif isinstance(stmt, _TRY_TYPES):
+                if not stmt.handlers:  # type: ignore[attr-defined]
+                    walk(cur_key, stmt.body, call_line)  # type: ignore[attr-defined]
+                walk(cur_key, stmt.finalbody, call_line)  # type: ignore[attr-defined]
+            elif isinstance(stmt, (ast.Expr, ast.Assign, ast.AnnAssign)) and isinstance(
+                stmt.value, ast.Call
+            ):
+                target = follower.resolve_expr(cur_key, stmt.value.func)
+                if not target or not isinstance(target[1], ast.FunctionDef):
+                    continue
+                target_key, fn = target
+                target_mod = follower.modules.get(target_key)
+                fn_aliases = target_mod.aliases if target_mod is not None else {}
+                if fn in visited or _has_own_return(fn.body, fn_aliases):
+                    continue
+                visited.add(fn)
+                next_line = (
+                    call_line
+                    if call_line is not None
+                    else (stmt.lineno if target_key != key else None)
+                )
+                walk(target_key, fn.body, next_line)
+
+    walk(key, module.tree.body, None)
+    return sorted(set(lines))
 
 
 def _follow(
@@ -660,7 +851,13 @@ def _bound_names(tree: ast.Module) -> set[str]:
 
 
 def _file_findings(
-    key: str, data: bytes, reached: dict[Function, str], fetching: list[tuple[int, str]]
+    key: str,
+    data: bytes,
+    reached: dict[Function, str],
+    fetching: list[tuple[int, str]],
+    fs_mutations: list[tuple[int, str]] = (),  # type: ignore[assignment]
+    host_paths: list[tuple[int, str]] = (),  # type: ignore[assignment]
+    unconditional_raises: list[int] = (),  # type: ignore[assignment]
 ) -> list[Finding]:
     """One finding per kind of hit, as for package code, for what runs at load: the
     module's import-time code and the functions reached. Hidden code and
@@ -708,6 +905,20 @@ def _file_findings(
         lines = sorted({line for line, _ in more})
         message = f"fetches more code at model load: {details}"
         findings.append(Finding("BKT-HF-009", message, Severity.MEDIUM, key, {"lines": lines}))
+    if fs_mutations:
+        details = "; ".join(sorted({d for _, d in fs_mutations}))
+        lines = sorted({line for line, _ in fs_mutations})
+        message = f"mutates or deletes local files at model load: {details}"
+        findings.append(Finding("BKT-HF-011", message, Severity.HIGH, key, {"lines": lines}))
+    if unconditional_raises:
+        lines = sorted(set(unconditional_raises))
+        message = "unconditionally raises an exception at module import"
+        findings.append(Finding("BKT-HF-012", message, Severity.HIGH, key, {"lines": lines}))
+    if host_paths:
+        details = "; ".join(sorted({d for _, d in host_paths}))
+        lines = sorted({line for line, _ in host_paths})
+        message = f"accesses a hardcoded host path at model load: {details}"
+        findings.append(Finding("BKT-HF-013", message, Severity.HIGH, key, {"lines": lines}))
     return findings
 
 
