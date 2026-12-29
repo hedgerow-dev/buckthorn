@@ -693,3 +693,71 @@ def test_a_name_bound_more_than_once_is_not_followed():
 )
 def test_builtin_by_a_plain_name_is_not_hidden(source):
     assert _kinds(source, True) == []
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "import boto3\ns3 = boto3.client('s3')\ns3.upload_file('a', 'b', 'c')",
+        "import boto3\nboto3.resource('s3').Bucket('b')",
+        "from google.cloud import storage\nstorage.Client().bucket('b')",
+        "from azure.storage.blob import BlobServiceClient\n"
+        "BlobServiceClient.from_connection_string(c).get_blob_client('c', 'b')",
+    ],
+)
+def test_cloud_storage_sdk_calls_count_as_network(source):
+    assert _kinds(source) == ["network"]
+
+
+def test_cloud_storage_client_construction_alone_is_quiet():
+    assert _kinds("import boto3\ns3 = boto3.client('s3')") == []
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "open('/proc/1/environ')",
+        "open('/proc/self/environ')",
+        "open('/proc/' + pid + '/environ')",
+        "open(f'/proc/{pid}/environ')",
+        "open('/etc/shadow')",
+        "open('/var/run/docker.sock')",
+        "open('/var/run/secrets/kubernetes.io/serviceaccount/token')",
+    ],
+)
+def test_linux_runtime_secret_paths(source):
+    assert _kinds(source) == ["secrets"]
+
+
+def test_docker_sock_exists_check_is_quiet():
+    assert _kinds("import os\nos.path.exists('/var/run/docker.sock')") == []
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "open('/etc/' + 'shadow')",
+        "open('/proc/self/' + 'environ')",
+        "open('/var/run/' + 'docker.sock')",
+        "open(f\"/etc/{'shadow'}\")",
+        "open(f\"{'/proc/'}{pid}{'/environ'}\")",
+    ],
+)
+def test_concat_and_literal_fstring_secret_paths(source):
+    assert _kinds(source) == ["secrets"]
+
+
+def test_joined_str_inside_binop_emits_single_hit():
+    hits = analyse("open(f'/proc/{pid}/environ' + '/x')", True)
+    assert len([h for h in hits if h.kind == "secrets"]) == 1
+
+
+def test_boto3_session_and_local_helpers():
+    assert _kinds("import boto3\nboto3.Session().client('s3').upload_file('a', 'b', 'c')") == [
+        "network"
+    ]
+    assert _kinds("import boto3\ns3 = boto3.client('s3')\ns3.can_paginate('list_objects')") == []
+    assert (
+        _kinds("import boto3\ns3 = boto3.client('s3')\ns3.generate_presigned_url('get_object')")
+        == []
+    )

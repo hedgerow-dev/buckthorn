@@ -88,6 +88,20 @@ _CLIENTS = frozenset(
         # build_opener(...).open(url) fetches as urlopen does.
         "urllib.request.build_opener",
         "urllib2.build_opener",
+        # Cloud storage SDK clients.
+        "boto3.Session",
+        "boto3.session.Session",
+        "boto3.Session().client",
+        "boto3.Session().resource",
+        "boto3.session.Session().client",
+        "boto3.session.Session().resource",
+        "boto3.client",
+        "boto3.resource",
+        "google.cloud.storage.Client",
+        "azure.storage.blob.BlobServiceClient",
+        "azure.storage.blob.BlobServiceClient.from_connection_string",
+        "azure.storage.blob.BlobClient",
+        "azure.storage.blob.BlobClient.from_connection_string",
     }
 )
 # Calls that open a file for reading, for `with open(p) as f: exec(f.read())`.
@@ -103,6 +117,11 @@ _CLIENT_SETUP = frozenset(
         "bind",
         "add_handler",
         "getsockname",
+        # boto3 local-only helpers and session client/resource constructors.
+        "client",
+        "resource",
+        "can_paginate",
+        "generate_presigned_url",
     }
 )
 
@@ -248,6 +267,8 @@ _SECRET_PATH = re.compile(
     r"|\.config[/\\]gcloud"
     r"|(?:^|[/\\])(?:id_rsa|id_ed25519|id_ecdsa|Login Data|logins\.json|key4\.db|wallet\.dat)"
     r"(?:$|[/\\.])"
+    r"|(?:/proc/(?:self|\d+|\*)/environ|/etc/shadow|/var/run/docker\.sock"
+    r"|/var/run/secrets/kubernetes\.io)(?:$|[/\\])"
 )
 # Calls that only build or test a path. A credential path inside nothing but
 # these is a path, not a read: botocore builds ~/.aws/... at import, opens it later.
@@ -1534,6 +1555,7 @@ class _Visitor(ast.NodeVisitor):
         self.open_files: list[dict[str, str | None]] = []  # `with open(p) as f` in scope
         # Files each function in scope wrote to, each as the parts of its path.
         self.written: list[list[frozenset[str]]] = [[]]
+        self._checked_str_exprs: set[int] = set()
 
     def resolve(self, node: ast.AST) -> str | None:
         if isinstance(node, ast.Name):
@@ -1786,6 +1808,58 @@ class _Visitor(ast.NodeVisitor):
     def visit_FormattedValue(self, node: ast.FormattedValue) -> None:
         if self.resolve(node.value) == "os.environ":
             self.hit("environ", node, "formats all of os.environ")
+        self.generic_visit(node)
+
+    def _collapse_dynamic_str(self, node: ast.AST) -> tuple[str, bool]:
+        """Collapse an f-string or string-add chain into (text, has_literal_secret)."""
+        parts: list[str] = []
+        has_literal_secret = False
+
+        def walk(cur: ast.AST) -> None:
+            nonlocal has_literal_secret
+            if isinstance(cur, ast.Constant) and isinstance(cur.value, str):
+                parts.append(cur.value)
+                if _SECRET_PATH.search(cur.value):
+                    has_literal_secret = True
+            elif isinstance(cur, ast.FormattedValue):
+                if isinstance(cur.value, ast.Constant) and isinstance(cur.value.value, str):
+                    parts.append(cur.value.value)
+                else:
+                    parts.append("*")
+            elif isinstance(cur, ast.JoinedStr):
+                self._checked_str_exprs.add(id(cur))
+                for val in cur.values:
+                    walk(val)
+            elif isinstance(cur, ast.BinOp) and isinstance(cur.op, ast.Add):
+                self._checked_str_exprs.add(id(cur))
+                walk(cur.left)
+                walk(cur.right)
+            else:
+                parts.append("*")
+
+        walk(node)
+        return "".join(parts), has_literal_secret
+
+    def visit_JoinedStr(self, node: ast.JoinedStr) -> None:
+        if id(node) not in self._checked_str_exprs and not all(
+            c in _PATH_BUILDERS for c in self.calls
+        ):
+            collapsed, has_literal_secret = self._collapse_dynamic_str(node)
+            if not has_literal_secret and (match := _SECRET_PATH.search(collapsed)):
+                hit_path = match.group(0).strip("/~")
+                self.hit("secrets", node, f"passes a credential path ({hit_path})")
+        self.generic_visit(node)
+
+    def visit_BinOp(self, node: ast.BinOp) -> None:
+        if (
+            isinstance(node.op, ast.Add)
+            and id(node) not in self._checked_str_exprs
+            and not all(c in _PATH_BUILDERS for c in self.calls)
+        ):
+            collapsed, has_literal_secret = self._collapse_dynamic_str(node)
+            if not has_literal_secret and (match := _SECRET_PATH.search(collapsed)):
+                hit_path = match.group(0).strip("/~")
+                self.hit("secrets", node, f"passes a credential path ({hit_path})")
         self.generic_visit(node)
 
     def visit_Constant(self, node: ast.Constant) -> None:
@@ -2071,7 +2145,7 @@ def _path_keys(node: ast.AST, deep: bool = False) -> set[str]:
 
 def _is_client_use(name: str | None) -> bool:
     """A call on a client object that uses it: Session().get, not Session().close."""
-    client, _, method = (name or "").partition("().")
+    client, _, method = (name or "").rpartition("().")
     return client in _CLIENTS and bool(method) and "." not in method and method not in _CLIENT_SETUP
 
 
