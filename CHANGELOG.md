@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.6.5 - 2026-12-29
+
+- Hardened Hugging Face remote-code scanning (`buckthorn/hf.py`): added `BKT-HF-011` (import/load-time local file mutation or deletion), `BKT-HF-012` (unconditional exception raised at module import, including class bodies, `try/finally`, and local helpers with no reachable `return`), and `BKT-HF-013` (hardcoded absolute host path I/O at model load).
+- Hardened Python AST scanning (`buckthorn/code.py`): added cloud storage SDK clients (`boto3`, Google Cloud Storage, Azure Blob Storage) as network clients, extended credential paths with `/proc/*/environ`, `/etc/shadow`, `/var/run/docker.sock`, and `/var/run/secrets/kubernetes.io`, and detected dynamic f-string and string-concatenation credential paths.
+- `buckthorn proxy` returns a plain-text usage hint on `GET /` instead of a 404.
 - `buckthorn init` pins the Action and pre-commit hook to v0.6.4.
 
 ## 0.6.4 - 2026-12-25
