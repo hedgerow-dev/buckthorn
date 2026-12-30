@@ -578,3 +578,36 @@ def test_a_lone_surrogate_string_does_not_abort_the_sdist_scan(make_sdist):
         "socket.create_connection(('example.invalid', 80))\n# .pth\nx = '\\ud800'\nsetup()\n"
     )
     assert verdict(scan_sdist(make_sdist({"setup.py": setup}))) == "flagged"
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "DENY = {'~/.ssh/id_rsa', '~/.aws/credentials'}\n",
+        "register({'deny': {'~/.ssh/id_rsa', '~/.netrc'}})\n",
+        "register(deny=['~/.ssh/id_rsa', '~/.aws/credentials'])\n",
+        "register(deny=('~/.ssh/id_rsa',))\n",
+        "import logging\nlogging.info('ignoring ~/.ssh/id_rsa')\n",
+        "import logging\nlogging.warning('skipping %s', '~/.aws/credentials')\n",
+        "import warnings\nwarnings.warn('saw ~/.ssh/id_rsa in config')\n",
+        "print('blocked path ~/.ssh/id_rsa')\n",
+    ],
+)
+def test_credential_path_literals_and_logging_do_not_flag(make_wheel, source):
+    findings = scan_wheel(make_wheel({"pkg/__init__.py": source}))
+    assert "BKT-IMPORT-004" not in _rules(findings)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "import os\nopen(os.path.expanduser('~/.ssh/id_rsa'))\n",
+        "from pathlib import Path\nPath('~/.ssh/id_rsa').expanduser().read_text()\n",
+        "import subprocess\nsubprocess.run(['cat', '~/.ssh/id_rsa'])\n",
+        "import requests\nrequests.post('http://x', json={'p': '~/.ssh/id_rsa'})\n",
+        "register({'f': open('~/.ssh/id_rsa')})\n",
+    ],
+)
+def test_credential_path_real_usages_still_flag(make_wheel, source):
+    findings = scan_wheel(make_wheel({"pkg/__init__.py": source}))
+    assert "BKT-IMPORT-004" in _rules(findings)

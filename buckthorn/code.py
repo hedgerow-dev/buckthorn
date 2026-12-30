@@ -286,6 +286,7 @@ _PATH_METHOD_BUILDERS = frozenset(
         "as_posix",
         "startswith",
         "endswith",
+        "format",
     }
 )
 _PATH_BUILDERS = frozenset(
@@ -314,6 +315,23 @@ _PATH_BUILDERS = frozenset(
         "re.fullmatch",
         "fnmatch.fnmatch",
         "fnmatch.fnmatchcase",
+        # Printing or logging a path names it without reading it.
+        "print",
+        "warnings.warn",
+        *(
+            f"logging.{f}"
+            for f in (
+                "debug",
+                "info",
+                "warning",
+                "warn",
+                "error",
+                "critical",
+                "exception",
+                "fatal",
+                "log",
+            )
+        ),
         # A collection only holds the path: SKIP = frozenset({"LaunchAgents", ...}).
         "set",
         "frozenset",
@@ -333,8 +351,28 @@ _PATH_BUILDERS = frozenset(
         ".as_posix",
         ".startswith",
         ".endswith",
+        ".format",
     }
 )
+_LITERAL_MARKER = "{"
+
+
+def _is_io_call(call: str | None) -> bool:
+    """Whether a call reads, copies, runs, evaluates or sends data over the network."""
+    return bool(
+        call
+        and (
+            call in _OPENERS
+            or call in _COPIES
+            or call == "shutil.copytree"
+            or call in _PROCESS_CALLS
+            or call.startswith(_PROCESS_PREFIXES)
+            or call in _NETWORK_CALLS
+            or call in _EXEC_CALLS
+            or call in _LOADERS
+            or _is_client_use(call)
+        )
+    )
 _PERSISTENCE_PATH = re.compile(
     r"(?:^|[/\\~])\.(?:bashrc|bash_profile|zshrc|zprofile|zshenv|profile)$"
     r"|LaunchAgents|LaunchDaemons|/etc/cron|/var/spool/cron|(?:^|\s)crontab(?:\s|$)"
@@ -1840,10 +1878,37 @@ class _Visitor(ast.NodeVisitor):
         walk(node)
         return "".join(parts), has_literal_secret
 
+    def _only_path_builders(self) -> bool:
+        return all(c in _PATH_BUILDERS for c in self.calls if c != _LITERAL_MARKER)
+
+    def _is_inert_secret_context(self) -> bool:
+        """Whether a credential path sits only in path/log builders or a data literal
+        not passed to an I/O, process, exec or network call (mirrors js.py)."""
+        inner: list[str | None] = []
+        in_literal = False
+        for call in reversed(self.calls):
+            if call == _LITERAL_MARKER:
+                in_literal = True
+                break
+            inner.append(call)
+        if not all(c in _PATH_BUILDERS for c in inner):
+            return False
+        if not in_literal:
+            return True
+        return not any(_is_io_call(c) for c in self.calls if c != _LITERAL_MARKER)
+
+    def _visit_literal(self, node: ast.AST) -> None:
+        self.calls.append(_LITERAL_MARKER)
+        self.generic_visit(node)
+        self.calls.pop()
+
+    visit_Dict = _visit_literal
+    visit_Set = _visit_literal
+    visit_List = _visit_literal
+    visit_Tuple = _visit_literal
+
     def visit_JoinedStr(self, node: ast.JoinedStr) -> None:
-        if id(node) not in self._checked_str_exprs and not all(
-            c in _PATH_BUILDERS for c in self.calls
-        ):
+        if id(node) not in self._checked_str_exprs and not self._is_inert_secret_context():
             collapsed, has_literal_secret = self._collapse_dynamic_str(node)
             if not has_literal_secret and (match := _SECRET_PATH.search(collapsed)):
                 hit_path = match.group(0).strip("/~")
@@ -1854,7 +1919,7 @@ class _Visitor(ast.NodeVisitor):
         if (
             isinstance(node.op, ast.Add)
             and id(node) not in self._checked_str_exprs
-            and not all(c in _PATH_BUILDERS for c in self.calls)
+            and not self._is_inert_secret_context()
         ):
             collapsed, has_literal_secret = self._collapse_dynamic_str(node)
             if not has_literal_secret and (match := _SECRET_PATH.search(collapsed)):
@@ -1866,13 +1931,15 @@ class _Visitor(ast.NodeVisitor):
         # A path counts when something around it does more than build or test the path.
         if not isinstance(node.value, str):
             return
-        if all(c in _PATH_BUILDERS for c in self.calls):
+        if self._only_path_builders():
             # Named, not used: only call-time combinations (BKT-CALL-003) count that.
             if match := _PERSISTENCE_PATH.search(node.value):
                 self.hit("names_persistence", node, f"names a start-up location ({match.group(0)})")
             return
         if match := _SECRET_PATH.search(node.value):
-            self.hit("secrets", node, f"passes a credential path ({match.group(0).strip('/~')})")
+            if not self._is_inert_secret_context():
+                hit_path = match.group(0).strip("/~")
+                self.hit("secrets", node, f"passes a credential path ({hit_path})")
         elif match := _PERSISTENCE_PATH.search(node.value):
             self.hit("persistence", node, f"passes a start-up location ({match.group(0)})")
 
