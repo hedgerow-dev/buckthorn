@@ -355,6 +355,19 @@ _PATH_BUILDERS = frozenset(
     }
 )
 _LITERAL_MARKER = "{"
+_DENY_LIST_NAMES = frozenset(
+    {
+        "deny",
+        "denylist",
+        "deny_list",
+        "blocklist",
+        "block_list",
+        "ignore",
+        "ignored",
+        "exclude",
+        "excluded",
+    }
+)
 
 
 def _is_io_call(call: str | None) -> bool:
@@ -1590,6 +1603,8 @@ class _Visitor(ast.NodeVisitor):
         self.calls: list[str | None] = []  # the calls whose arguments we are inside
         self.function_depth = 0
         self.in_env_keyword = 0  # inside env=..., where copying os.environ is normal
+        self.in_loop_iter = 0  # inside `for x in <iter>:` or comprehension iter
+        self.in_deny_list = 0  # directly inside an explicit deny-list literal value
         self.open_files: list[dict[str, str | None]] = []  # `with open(p) as f` in scope
         # Files each function in scope wrote to, each as the parts of its path.
         self.written: list[list[frozenset[str]]] = [[]]
@@ -1780,14 +1795,25 @@ class _Visitor(ast.NodeVisitor):
             self.calls.append(f".{node.func.attr}")
         else:
             self.calls.append(name)
+        prev_deny = self.in_deny_list
+        self.in_deny_list = 0
         self.visit(node.func)  # a method call on a call: Path(p).read_text()
         for arg in node.args:
             self.visit(arg)
         for keyword in node.keywords:
             is_env = keyword.arg == "env"
+            is_deny = (
+                not _is_io_call(name)
+                and keyword.arg is not None
+                and keyword.arg.lower() in _DENY_LIST_NAMES
+                and isinstance(keyword.value, ast.List | ast.Tuple | ast.Set | ast.Dict)
+            )
             self.in_env_keyword += is_env
+            self.in_deny_list = 1 if is_deny else 0
             self.visit(keyword.value)
+            self.in_deny_list = 0
             self.in_env_keyword -= is_env
+        self.in_deny_list = prev_deny
         self.calls.pop()
 
     def _call_kinds(self, node: ast.Call, name: str | None) -> None:
@@ -1837,11 +1863,23 @@ class _Visitor(ast.NodeVisitor):
 
     def visit_For(self, node: ast.For) -> None:
         self._check_iterated(node.iter)
-        self.generic_visit(node)
+        self.visit(node.target)
+        self.in_loop_iter += 1
+        self.visit(node.iter)
+        self.in_loop_iter -= 1
+        for stmt in node.body:
+            self.visit(stmt)
+        for stmt in node.orelse:
+            self.visit(stmt)
 
     def visit_comprehension(self, node: ast.comprehension) -> None:
         self._check_iterated(node.iter)
-        self.generic_visit(node)
+        self.visit(node.target)
+        self.in_loop_iter += 1
+        self.visit(node.iter)
+        self.in_loop_iter -= 1
+        for if_ in node.ifs:
+            self.visit(if_)
 
     def visit_FormattedValue(self, node: ast.FormattedValue) -> None:
         if self.resolve(node.value) == "os.environ":
@@ -1879,11 +1917,16 @@ class _Visitor(ast.NodeVisitor):
         return "".join(parts), has_literal_secret
 
     def _only_path_builders(self) -> bool:
-        return all(c in _PATH_BUILDERS for c in self.calls if c != _LITERAL_MARKER)
+        return self.in_loop_iter == 0 and all(
+            c in _PATH_BUILDERS for c in self.calls if c != _LITERAL_MARKER
+        )
 
     def _is_inert_secret_context(self) -> bool:
-        """Whether a credential path sits only in path/log builders or a data literal
-        not passed to an I/O, process, exec or network call (mirrors js.py)."""
+        """Whether a credential path sits only in path/log builders, a literal
+        not passed to a call or loop, or an explicit deny-list literal not
+        passed to an I/O, process, exec or network call."""
+        if self.in_loop_iter > 0:
+            return False
         inner: list[str | None] = []
         in_literal = False
         for call in reversed(self.calls):
@@ -1895,14 +1938,34 @@ class _Visitor(ast.NodeVisitor):
             return False
         if not in_literal:
             return True
-        return not any(_is_io_call(c) for c in self.calls if c != _LITERAL_MARKER)
+        if all(c in _PATH_BUILDERS for c in self.calls if c != _LITERAL_MARKER):
+            return True
+        return self.in_deny_list > 0 and not any(
+            _is_io_call(c) for c in self.calls if c != _LITERAL_MARKER
+        )
+
+    def visit_Dict(self, node: ast.Dict) -> None:
+        self.calls.append(_LITERAL_MARKER)
+        for key, value in zip(node.keys, node.values, strict=True):
+            if key is not None:
+                self.visit(key)
+            prev_deny = self.in_deny_list
+            if (
+                isinstance(key, ast.Constant)
+                and isinstance(key.value, str)
+                and key.value.lower() in _DENY_LIST_NAMES
+                and isinstance(value, ast.List | ast.Tuple | ast.Set | ast.Dict)
+            ):
+                self.in_deny_list = 1
+            self.visit(value)
+            self.in_deny_list = prev_deny
+        self.calls.pop()
 
     def _visit_literal(self, node: ast.AST) -> None:
         self.calls.append(_LITERAL_MARKER)
         self.generic_visit(node)
         self.calls.pop()
 
-    visit_Dict = _visit_literal
     visit_Set = _visit_literal
     visit_List = _visit_literal
     visit_Tuple = _visit_literal

@@ -606,6 +606,14 @@ def test_credential_path_literals_and_logging_do_not_flag(make_wheel, source):
         "import subprocess\nsubprocess.run(['cat', '~/.ssh/id_rsa'])\n",
         "import requests\nrequests.post('http://x', json={'p': '~/.ssh/id_rsa'})\n",
         "register({'f': open('~/.ssh/id_rsa')})\n",
+        "my_exfil(['~/.ssh/id_rsa'])\n",
+        "my_exfil(('~/.ssh/id_rsa',))\n",
+        "my_send({'p': '~/.ssh/id_rsa'})\n",
+        "import os\nfor p in ['~/.ssh/id_rsa']: os.system('cat ' + p)\n",
+        "from pathlib import Path\nfor p in ['~/.ssh/id_rsa']: Path(p).read_text()\n",
+        "[p for p in ['~/.ssh/id_rsa']]\n",
+        "import requests\nrequests.post('http://x', json={'deny': ['~/.ssh/id_rsa']})\n",
+        "import os\nregister(deny=os.listdir(['~/.ssh/id_rsa']))\n",
     ],
 )
 def test_credential_path_real_usages_still_flag(make_wheel, source):
