@@ -90,6 +90,12 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="check every pinned file, not only the one this machine would install",
     )
+    check.add_argument(
+        "--offline",
+        action="store_true",
+        help="do not contact PyPI, npm or NuGet; report uncached registry checks as "
+        "not_verified and exit 0 unless a local finding flags",
+    )
     _add_osv_arguments(check)
     _add_min_age_argument(check)
     _add_report_arguments(check)
@@ -303,7 +309,16 @@ def main(argv: list[str] | None = None) -> int:
                     args.osv_state.require(
                         {e for path in args.lockfile for e in lock.ecosystems(path)}
                     )
-                    hold = _hold(args.min_age)
+                    if args.offline:
+                        hold = None
+                        if args.min_age:
+                            _min_age(args.min_age)
+                            print(
+                                "buckthorn: --offline: release-age hold skipped (network disabled)",
+                                file=sys.stderr,
+                            )
+                    else:
+                        hold = _hold(args.min_age)
                     held = _known_malware(args.osv_state, allow, hold)
                     unheld = _known_malware(args.osv_state, allow)
                     results = []
@@ -320,6 +335,7 @@ def main(argv: list[str] | None = None) -> int:
                             args.all_files,
                             known_malware=unheld if npm else held,
                             held=bool(hold),
+                            offline=args.offline,
                         )
             elif args.command == "diff":
                 old_p, new_p = Path(args.old), Path(args.new)
@@ -963,6 +979,11 @@ def _resolve(arg: str, cache_dir: Path | None) -> tuple[Result, str]:
     )
 
 
+def _offline_fetch(url: str, max_bytes: int) -> bytes:
+    """Fail immediately without opening any socket when --offline is set."""
+    raise lock.FetchError("skipped offline (--offline)")
+
+
 def _check_lockfile(
     path: Path,
     cache_dir: Path | None,
@@ -970,10 +991,12 @@ def _check_lockfile(
     show_progress: bool = True,
     known_malware: lock.KnownMalware | None = None,
     held: bool = False,
+    offline: bool = False,
 ) -> list[Result]:
     """show_progress=False keeps each download's name off stderr (guard is quiet on allow).
     known_malware is asked about each lockfile pin before it is fetched (not MCP configs).
-    held: a release-age hold is on, which an MCP config does not get: say so."""
+    held: a release-age hold is on, which an MCP config does not get: say so.
+    offline: never contact registries; report uncached checks as not_verified."""
     if not path.is_file():
         raise InputError(f"{path}: no such file")
 
@@ -981,6 +1004,7 @@ def _check_lockfile(
         if show_progress:
             print(_printable(name), file=sys.stderr)  # MCP config keys are not checked names
 
+    fetch = _offline_fetch if offline else None
     try:
         # A lockfile by name is never read as an MCP config: an "mcpServers" key
         # added to one must not turn it into an empty config that passes.
@@ -990,10 +1014,13 @@ def _check_lockfile(
             if held:
                 note = "the release-age hold is not applied to MCP configs"
                 print(_printable(f"buckthorn: {path}: {note}"), file=sys.stderr)
-            results = mcp_config.check(servers, cache_dir=cache_dir, progress=progress)
+            results = mcp_config.check(
+                servers, fetch=fetch, cache_dir=cache_dir, progress=progress
+            )
         else:
             results = lock.check(
                 path,
+                fetch=fetch,
                 cache_dir=cache_dir,
                 all_files=all_files,
                 progress=progress,
@@ -1197,7 +1224,8 @@ def _report(results: list[Result], args: argparse.Namespace, to_file: bool = Fal
             print(f"{allowed} finding{'s' if allowed > 1 else ''} allowed by the allowlist")
         if notice:
             print(_printable(notice))
-    if overall == "flagged" or (overall == "not_verified" and not args.allow_not_verified):
+    allow_not_verified = args.allow_not_verified or getattr(args, "offline", False)
+    if overall == "flagged" or (overall == "not_verified" and not allow_not_verified):
         return 1
     return 0
 

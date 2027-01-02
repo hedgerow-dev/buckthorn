@@ -1050,3 +1050,33 @@ def test_default_empty_auth_nonce_allows_control_endpoints(tmp_path):
     finally:
         _stop_proxy(server)
         srv_thread.join(timeout=2.0)
+
+
+def test_root_route_prints_hint_without_leaking_nonce(tmp_path):
+    cfg = proxy.ProxyConfig(cache_dir=tmp_path / "cache", auth_nonce="secret-nonce-value")
+    server, _state, url = proxy.start_server(cfg, host="127.0.0.1", port=0)
+    srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    srv_thread.start()
+    try:
+        code, body, hdrs = _fetch(f"{url}/")
+        assert code == 200
+        assert hdrs.get("content-type") == "text/plain; charset=utf-8"
+        assert hdrs.get("x-content-type-options") == "nosniff"
+        assert hdrs.get("content-security-policy") == "default-src 'none'; sandbox"
+        assert "x-hedgerow-nonce" not in hdrs
+        text = body.decode("utf-8")
+        assert "hedgerow ui" in text
+        assert "secret-nonce-value" not in text
+
+        head_req = urllib.request.Request(f"{url}/", method="HEAD")
+        with urllib.request.urlopen(head_req, timeout=5) as resp:
+            assert resp.status == 200
+            assert resp.headers.get("X-Hedgerow-Nonce") is None
+            assert resp.read() == b""
+
+        code_404, body_404, _ = _fetch(f"{url}/does-not-exist")
+        assert code_404 == 404
+        assert b"unknown route" in body_404
+    finally:
+        _stop_proxy(server)
+        srv_thread.join(timeout=2.0)

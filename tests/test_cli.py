@@ -178,3 +178,66 @@ def test_write_allowlist_escapes_glob_characters_in_file_names(make_wheel, tmp_p
     assert main(["scan", "--allowlist", str(baseline), str(path)]) == 0
     other = make_wheel({"[x].pth": SHADOW, "evil.pth": SHADOW})
     assert main(["scan", "--allowlist", str(baseline), str(other)]) == 1
+
+
+def test_check_offline_skips_network_and_reports_not_verified(tmp_path, monkeypatch, capsys):
+    import socket
+
+    from buckthorn import lock
+
+    calls = []
+
+    def boom(*args, **kwargs):
+        calls.append(args)
+        raise AssertionError("network must not be called in --offline mode")
+
+    monkeypatch.setattr(socket, "create_connection", boom)
+    monkeypatch.setattr(lock, "fetch_url", boom)
+
+    sha = "a" * 64
+    req = tmp_path / "requirements.txt"
+    req.write_text(f"pkg==1.0 --hash=sha256:{sha}\n")
+    assert main(["check", "--offline", "--min-age", "7d", "--format", "json", str(req)]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert calls == []
+    assert report["verdict"] == "not_verified"
+    (artifact,) = report["artifacts"]
+    assert artifact["verdict"] == "not_verified"
+    assert any(
+        f["rule_id"] == "BKT-LOCK-002" and "offline" in f["message"] for f in artifact["findings"]
+    )
+
+
+def test_check_offline_flags_cached_artifact_without_network(
+    tmp_path, make_wheel, monkeypatch, capsys
+):
+    import socket
+
+    from buckthorn import lock
+
+    def boom(*args, **kwargs):
+        raise AssertionError("network must not be called in --offline mode")
+
+    monkeypatch.setattr(socket, "create_connection", boom)
+    monkeypatch.setattr(lock, "fetch_url", boom)
+
+    data = make_wheel({"pkg.pth": SHADOW}).read_bytes()
+    sha = hashlib.sha256(data).hexdigest()
+    filename = "pkg-1.0-py3-none-any.whl"
+    cache = tmp_path / "cache"
+    entry = cache / sha / filename
+    entry.parent.mkdir(parents=True)
+    entry.write_bytes(data)
+
+    uv_lock = tmp_path / "uv.lock"
+    url = f"https://files.pythonhosted.org/packages/aa/{filename}"
+    uv_lock.write_text(
+        'version = 1\n[[package]]\nname = "pkg"\nversion = "1.0"\n'
+        'source = { registry = "https://pypi.org/simple" }\n'
+        f'wheels = [{{ url = "{url}", hash = "sha256:{sha}" }}]\n'
+    )
+    args = ["check", "--offline", "--cache-dir", str(cache), "--format", "json", str(uv_lock)]
+    assert main(args) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["verdict"] == "flagged"
+    assert report["artifacts"][0]["findings"][0]["rule_id"] == "BKT-PTH-002"

@@ -88,6 +88,20 @@ _CLIENTS = frozenset(
         # build_opener(...).open(url) fetches as urlopen does.
         "urllib.request.build_opener",
         "urllib2.build_opener",
+        # Cloud storage SDK clients.
+        "boto3.Session",
+        "boto3.session.Session",
+        "boto3.Session().client",
+        "boto3.Session().resource",
+        "boto3.session.Session().client",
+        "boto3.session.Session().resource",
+        "boto3.client",
+        "boto3.resource",
+        "google.cloud.storage.Client",
+        "azure.storage.blob.BlobServiceClient",
+        "azure.storage.blob.BlobServiceClient.from_connection_string",
+        "azure.storage.blob.BlobClient",
+        "azure.storage.blob.BlobClient.from_connection_string",
     }
 )
 # Calls that open a file for reading, for `with open(p) as f: exec(f.read())`.
@@ -103,6 +117,11 @@ _CLIENT_SETUP = frozenset(
         "bind",
         "add_handler",
         "getsockname",
+        # boto3 local-only helpers and session client/resource constructors.
+        "client",
+        "resource",
+        "can_paginate",
+        "generate_presigned_url",
     }
 )
 
@@ -248,6 +267,8 @@ _SECRET_PATH = re.compile(
     r"|\.config[/\\]gcloud"
     r"|(?:^|[/\\])(?:id_rsa|id_ed25519|id_ecdsa|Login Data|logins\.json|key4\.db|wallet\.dat)"
     r"(?:$|[/\\.])"
+    r"|(?:/proc/(?:self|\d+|\*)/environ|/etc/shadow|/var/run/docker\.sock"
+    r"|/var/run/secrets/kubernetes\.io)(?:$|[/\\])"
 )
 # Calls that only build or test a path. A credential path inside nothing but
 # these is a path, not a read: botocore builds ~/.aws/... at import, opens it later.
@@ -265,6 +286,7 @@ _PATH_METHOD_BUILDERS = frozenset(
         "as_posix",
         "startswith",
         "endswith",
+        "format",
     }
 )
 _PATH_BUILDERS = frozenset(
@@ -293,6 +315,23 @@ _PATH_BUILDERS = frozenset(
         "re.fullmatch",
         "fnmatch.fnmatch",
         "fnmatch.fnmatchcase",
+        # Printing or logging a path names it without reading it.
+        "print",
+        "warnings.warn",
+        *(
+            f"logging.{f}"
+            for f in (
+                "debug",
+                "info",
+                "warning",
+                "warn",
+                "error",
+                "critical",
+                "exception",
+                "fatal",
+                "log",
+            )
+        ),
         # A collection only holds the path: SKIP = frozenset({"LaunchAgents", ...}).
         "set",
         "frozenset",
@@ -312,8 +351,41 @@ _PATH_BUILDERS = frozenset(
         ".as_posix",
         ".startswith",
         ".endswith",
+        ".format",
     }
 )
+_LITERAL_MARKER = "{"
+_DENY_LIST_NAMES = frozenset(
+    {
+        "deny",
+        "denylist",
+        "deny_list",
+        "blocklist",
+        "block_list",
+        "ignore",
+        "ignored",
+        "exclude",
+        "excluded",
+    }
+)
+
+
+def _is_io_call(call: str | None) -> bool:
+    """Whether a call reads, copies, runs, evaluates or sends data over the network."""
+    return bool(
+        call
+        and (
+            call in _OPENERS
+            or call in _COPIES
+            or call == "shutil.copytree"
+            or call in _PROCESS_CALLS
+            or call.startswith(_PROCESS_PREFIXES)
+            or call in _NETWORK_CALLS
+            or call in _EXEC_CALLS
+            or call in _LOADERS
+            or _is_client_use(call)
+        )
+    )
 _PERSISTENCE_PATH = re.compile(
     r"(?:^|[/\\~])\.(?:bashrc|bash_profile|zshrc|zprofile|zshenv|profile)$"
     r"|LaunchAgents|LaunchDaemons|/etc/cron|/var/spool/cron|(?:^|\s)crontab(?:\s|$)"
@@ -1531,9 +1603,12 @@ class _Visitor(ast.NodeVisitor):
         self.calls: list[str | None] = []  # the calls whose arguments we are inside
         self.function_depth = 0
         self.in_env_keyword = 0  # inside env=..., where copying os.environ is normal
+        self.in_loop_iter = 0  # inside `for x in <iter>:` or comprehension iter
+        self.in_deny_list = 0  # directly inside an explicit deny-list literal value
         self.open_files: list[dict[str, str | None]] = []  # `with open(p) as f` in scope
         # Files each function in scope wrote to, each as the parts of its path.
         self.written: list[list[frozenset[str]]] = [[]]
+        self._checked_str_exprs: set[int] = set()
 
     def resolve(self, node: ast.AST) -> str | None:
         if isinstance(node, ast.Name):
@@ -1720,14 +1795,25 @@ class _Visitor(ast.NodeVisitor):
             self.calls.append(f".{node.func.attr}")
         else:
             self.calls.append(name)
+        prev_deny = self.in_deny_list
+        self.in_deny_list = 0
         self.visit(node.func)  # a method call on a call: Path(p).read_text()
         for arg in node.args:
             self.visit(arg)
         for keyword in node.keywords:
             is_env = keyword.arg == "env"
+            is_deny = (
+                not _is_io_call(name)
+                and keyword.arg is not None
+                and keyword.arg.lower() in _DENY_LIST_NAMES
+                and isinstance(keyword.value, ast.List | ast.Tuple | ast.Set | ast.Dict)
+            )
             self.in_env_keyword += is_env
+            self.in_deny_list = 1 if is_deny else 0
             self.visit(keyword.value)
+            self.in_deny_list = 0
             self.in_env_keyword -= is_env
+        self.in_deny_list = prev_deny
         self.calls.pop()
 
     def _call_kinds(self, node: ast.Call, name: str | None) -> None:
@@ -1777,28 +1863,146 @@ class _Visitor(ast.NodeVisitor):
 
     def visit_For(self, node: ast.For) -> None:
         self._check_iterated(node.iter)
-        self.generic_visit(node)
+        self.visit(node.target)
+        self.in_loop_iter += 1
+        self.visit(node.iter)
+        self.in_loop_iter -= 1
+        for stmt in node.body:
+            self.visit(stmt)
+        for stmt in node.orelse:
+            self.visit(stmt)
 
     def visit_comprehension(self, node: ast.comprehension) -> None:
         self._check_iterated(node.iter)
-        self.generic_visit(node)
+        self.visit(node.target)
+        self.in_loop_iter += 1
+        self.visit(node.iter)
+        self.in_loop_iter -= 1
+        for if_ in node.ifs:
+            self.visit(if_)
 
     def visit_FormattedValue(self, node: ast.FormattedValue) -> None:
         if self.resolve(node.value) == "os.environ":
             self.hit("environ", node, "formats all of os.environ")
         self.generic_visit(node)
 
+    def _collapse_dynamic_str(self, node: ast.AST) -> tuple[str, bool]:
+        """Collapse an f-string or string-add chain into (text, has_literal_secret)."""
+        parts: list[str] = []
+        has_literal_secret = False
+
+        def walk(cur: ast.AST) -> None:
+            nonlocal has_literal_secret
+            if isinstance(cur, ast.Constant) and isinstance(cur.value, str):
+                parts.append(cur.value)
+                if _SECRET_PATH.search(cur.value):
+                    has_literal_secret = True
+            elif isinstance(cur, ast.FormattedValue):
+                if isinstance(cur.value, ast.Constant) and isinstance(cur.value.value, str):
+                    parts.append(cur.value.value)
+                else:
+                    parts.append("*")
+            elif isinstance(cur, ast.JoinedStr):
+                self._checked_str_exprs.add(id(cur))
+                for val in cur.values:
+                    walk(val)
+            elif isinstance(cur, ast.BinOp) and isinstance(cur.op, ast.Add):
+                self._checked_str_exprs.add(id(cur))
+                walk(cur.left)
+                walk(cur.right)
+            else:
+                parts.append("*")
+
+        walk(node)
+        return "".join(parts), has_literal_secret
+
+    def _only_path_builders(self) -> bool:
+        return self.in_loop_iter == 0 and all(
+            c in _PATH_BUILDERS for c in self.calls if c != _LITERAL_MARKER
+        )
+
+    def _is_inert_secret_context(self) -> bool:
+        """Whether a credential path sits only in path/log builders, a literal
+        not passed to a call or loop, or an explicit deny-list literal not
+        passed to an I/O, process, exec or network call."""
+        if self.in_loop_iter > 0:
+            return False
+        inner: list[str | None] = []
+        in_literal = False
+        for call in reversed(self.calls):
+            if call == _LITERAL_MARKER:
+                in_literal = True
+                break
+            inner.append(call)
+        if not all(c in _PATH_BUILDERS for c in inner):
+            return False
+        if not in_literal:
+            return True
+        if all(c in _PATH_BUILDERS for c in self.calls if c != _LITERAL_MARKER):
+            return True
+        return self.in_deny_list > 0 and not any(
+            _is_io_call(c) for c in self.calls if c != _LITERAL_MARKER
+        )
+
+    def visit_Dict(self, node: ast.Dict) -> None:
+        self.calls.append(_LITERAL_MARKER)
+        for key, value in zip(node.keys, node.values, strict=True):
+            if key is not None:
+                self.visit(key)
+            prev_deny = self.in_deny_list
+            if (
+                isinstance(key, ast.Constant)
+                and isinstance(key.value, str)
+                and key.value.lower() in _DENY_LIST_NAMES
+                and isinstance(value, ast.List | ast.Tuple | ast.Set | ast.Dict)
+            ):
+                self.in_deny_list = 1
+            self.visit(value)
+            self.in_deny_list = prev_deny
+        self.calls.pop()
+
+    def _visit_literal(self, node: ast.AST) -> None:
+        self.calls.append(_LITERAL_MARKER)
+        self.generic_visit(node)
+        self.calls.pop()
+
+    visit_Set = _visit_literal
+    visit_List = _visit_literal
+    visit_Tuple = _visit_literal
+
+    def visit_JoinedStr(self, node: ast.JoinedStr) -> None:
+        if id(node) not in self._checked_str_exprs and not self._is_inert_secret_context():
+            collapsed, has_literal_secret = self._collapse_dynamic_str(node)
+            if not has_literal_secret and (match := _SECRET_PATH.search(collapsed)):
+                hit_path = match.group(0).strip("/~")
+                self.hit("secrets", node, f"passes a credential path ({hit_path})")
+        self.generic_visit(node)
+
+    def visit_BinOp(self, node: ast.BinOp) -> None:
+        if (
+            isinstance(node.op, ast.Add)
+            and id(node) not in self._checked_str_exprs
+            and not self._is_inert_secret_context()
+        ):
+            collapsed, has_literal_secret = self._collapse_dynamic_str(node)
+            if not has_literal_secret and (match := _SECRET_PATH.search(collapsed)):
+                hit_path = match.group(0).strip("/~")
+                self.hit("secrets", node, f"passes a credential path ({hit_path})")
+        self.generic_visit(node)
+
     def visit_Constant(self, node: ast.Constant) -> None:
         # A path counts when something around it does more than build or test the path.
         if not isinstance(node.value, str):
             return
-        if all(c in _PATH_BUILDERS for c in self.calls):
+        if self._only_path_builders():
             # Named, not used: only call-time combinations (BKT-CALL-003) count that.
             if match := _PERSISTENCE_PATH.search(node.value):
                 self.hit("names_persistence", node, f"names a start-up location ({match.group(0)})")
             return
         if match := _SECRET_PATH.search(node.value):
-            self.hit("secrets", node, f"passes a credential path ({match.group(0).strip('/~')})")
+            if not self._is_inert_secret_context():
+                hit_path = match.group(0).strip("/~")
+                self.hit("secrets", node, f"passes a credential path ({hit_path})")
         elif match := _PERSISTENCE_PATH.search(node.value):
             self.hit("persistence", node, f"passes a start-up location ({match.group(0)})")
 
@@ -2071,7 +2275,7 @@ def _path_keys(node: ast.AST, deep: bool = False) -> set[str]:
 
 def _is_client_use(name: str | None) -> bool:
     """A call on a client object that uses it: Session().get, not Session().close."""
-    client, _, method = (name or "").partition("().")
+    client, _, method = (name or "").rpartition("().")
     return client in _CLIENTS and bool(method) and "." not in method and method not in _CLIENT_SETUP
 
 
