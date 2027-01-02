@@ -461,6 +461,63 @@ def test_pep658_metadata_is_served_not_scanned_as_an_artifact(tmp_path, mock_ups
         _stop_proxy(server)
 
 
+def test_pip_style_metadata_request_through_rewritten_link(tmp_path, mock_upstream):
+    """pip builds the PEP 658 URL as url_without_fragment + '.metadata'.
+
+    Rewritten wheel links put the upstream URL in ?u=, so that suffix lands on
+    the query value. The proxy must still serve the metadata file, then scan
+    the wheel itself when it is fetched.
+    """
+    server, state, url = _start_proxy(tmp_path, mock_upstream)
+    try:
+        code, body, _ = _fetch(
+            f"{url}/pypi/cleanpkg/", {"Accept": "application/vnd.pypi.simple.v1+json"}
+        )
+        assert code == 200
+        rewritten = json.loads(body)["files"][0]["url"]
+        pip_metadata_url = rewritten.split("#", 1)[0] + ".metadata"
+        parsed_meta = urllib.parse.urlsplit(pip_metadata_url)
+        assert parsed_meta.path.endswith(".whl")
+        assert parsed_meta.query.endswith(".metadata")
+
+        code, meta, hdrs = _fetch(pip_metadata_url)
+        assert code == 200
+        assert b"Name: cleanpkg" in meta
+        assert hdrs["x-hedgerow-scan"] == "metadata"
+        assert mock_upstream["hits"].get("/files/cleanpkg-1.0.0-py3-none-any.whl.metadata", 0) == 1
+        assert mock_upstream["hits"].get("/files/cleanpkg-1.0.0-py3-none-any.whl", 0) == 0
+
+        wheel_url = rewritten.split("#", 1)[0]
+        code, data, hdrs = _fetch(wheel_url)
+        assert code == 200 and data == mock_upstream["clean_whl"]
+        assert hdrs["x-hedgerow-scan"] == "clean"
+
+        # HTML rewrite uses the same ?u= shape; pip appends .metadata the same way.
+        code, html_body, _ = _fetch(f"{url}/pypi/cleanpkg/", {"Accept": "text/html"})
+        assert code == 200
+        href_m = proxy._HTML_ATTR_HREF_RE.search(html_body.decode())
+        assert href_m is not None
+        html_rewritten = href_m.group(3).replace("&amp;", "&")
+        html_pip_metadata = html_rewritten.split("#", 1)[0] + ".metadata"
+        code, html_meta, html_hdrs = _fetch(html_pip_metadata)
+        assert code == 200
+        assert b"Name: cleanpkg" in html_meta
+        assert html_hdrs["x-hedgerow-scan"] == "metadata"
+
+        # Off-allowlist hosts stay refused when pip appends .metadata to ?u=.
+        evil_u = urllib.parse.quote("https://evil.example/x.whl", safe="")
+        code, _, _ = _fetch(
+            f"{url}/pypi-files/x-1.0-py3-none-any.whl?u={evil_u}.metadata"
+        )
+        assert code == 403
+
+        events = state.events_since(0)["events"]
+        assert all(e["verdict"] != "not_verified" for e in events)
+        assert any(e["artifact"].endswith(".whl") and e["verdict"] == "clean" for e in events)
+    finally:
+        _stop_proxy(server)
+
+
 def test_healthz_does_not_deadlock_when_hayward_lazy_loaded():
     server, _state, url = proxy.start_server(proxy.ProxyConfig(enable_hayward=True), port=0)
     thread = threading.Thread(target=server.serve_forever, daemon=True)

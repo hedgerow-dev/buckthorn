@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `buckthorn proxy` serves pip's PEP 658 metadata requests on rewritten wheel links. pip appends `.metadata` to the full URL, which landed in `?u=` and made the proxy scan the metadata text as a wheel (`BKT-SKIP-001`, HTTP 403). The wheel itself is still scanned when it is fetched.
+
 ## 0.6.5 - 2026-12-29
 
 - Hardened Hugging Face remote-code scanning (`buckthorn/hf.py`): added `BKT-HF-011` (import/load-time local file mutation or deletion), `BKT-HF-012` (unconditional exception raised at module import, including class bodies, `try/finally`, and local helpers with no reachable `return`), and `BKT-HF-013` (hardcoded absolute host path I/O at model load).
